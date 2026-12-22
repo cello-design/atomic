@@ -1,22 +1,60 @@
-# Atomic
+<p align="center">
+  <img src="assets/brand/Atomic-chromatic.svg" width="150" alt="">
+</p>
 
-**A native design app for humans and agents, built in Rust.**
+<h1 align="center">Atomic</h1>
 
-You and your AI agents work on the same canvas, in the same files. Atomic runs on your own GPU, on Mac and Windows, with no account and no browser. It works offline.
+<p align="center">
+  <b>Design without a browser.</b><br>
+  A native design app where you and your agents work on the same canvas. Built in Rust.
+</p>
 
-[Download](https://atomic.cello.design) · [Manual](docs/manual/index.md) · [Agent reference](docs/agent/mcp-reference.md) · MIT license
+<p align="center">
+  <a href="https://atomic.cello.design/releases/v0.1.1/Atomic-macos-arm64.zip"><img src=".github/readme/download-mac.png" height="44" alt="Download for Mac"></a>&nbsp;
+  <a href="https://atomic.cello.design/releases/v0.1.1/Atomic-windows-x64.zip"><img src=".github/readme/download-win.png" height="44" alt="Download for Windows"></a>
+</p>
 
-## What it does
+<p align="center">
+  <a href="https://atomic.cello.design">Website</a> ·
+  <a href="https://atomic.cello.design/why.html">Why</a> ·
+  <a href="https://atomic.cello.design/how-it-works.html">How it works</a> ·
+  <a href="docs/manual/index.md">Manual</a> ·
+  <a href="docs/agent/mcp-reference.md">Agent reference</a>
+</p>
 
-- **Design.** Frames, vectors, text, images, Auto Layout and components with typed props and slots.
-- **Keep a design system.** Color, type, spacing and motion tokens live in `style.json`, with contrast checks as you work.
-- **Use shaders.** Pick a built-in GPU finish or write your own in WGSL.
-- **Connect flows.** Link screens, play them in the app, or export a clickable HTML prototype.
-- **Animate.** Move between two frames and export MP4, MOV, GIF or WebM. MOV and WebM can keep a transparent background. Video needs [FFmpeg](https://ffmpeg.org).
-- **Export code.** React, SwiftUI, HTML and Svelte, plus SVG, PNG, WebP, PDF and design tokens. Shader layers export as still pictures.
-- **Catch lazy design.** Choose the fonts and phrases to avoid. Atomic flags them when you or an agent use them.
+<p align="center">
+  <img src=".github/readme/app.webp" width="100%" alt="Two agents fill a poster, a phone screen, a ticket and a story in the Atomic window, each with its own cursor.">
+</p>
 
-Every project is a plain folder you can read, copy and put in git. Undo works across your edits and your agents' edits.
+Atomic runs on your own graphics card, on Mac and Windows. It works offline and you don't need an account. Every project is a plain folder you can read, copy and put in git.
+
+## Try an agent's idea next to yours
+
+Agents can work on a branch while your design stays as it is. Drag the divider to compare, then accept or discard. Undo works across your edits and your agents' edits.
+
+<img src=".github/readme/branch.webp" width="100%" alt="The same poster split down the middle, with the original blue knot on the left and the mint branch on the right.">
+
+## Ban a font
+
+Choose the fonts and phrases you're tired of. Atomic flags them when you or an agent use them.
+
+<img src=".github/readme/xray.webp" width="100%" alt="X-Ray marks the word Saturday with the label banned default font.">
+
+## What you can make
+
+<table>
+  <tr><td><b>Designs</b></td><td>Frames, vectors, text, images, Auto Layout, and components with typed props and slots</td></tr>
+  <tr><td><b>Design systems</b></td><td>Color, type, spacing and motion tokens in <code>style.json</code>, with contrast checks as you work</td></tr>
+  <tr><td><b>Shaders</b></td><td>Built-in GPU finishes, or your own in WGSL</td></tr>
+  <tr><td><b>Prototypes</b></td><td>Link screens and play them in the app, or export a clickable HTML version</td></tr>
+  <tr><td><b>Animation</b></td><td>Move between two frames and export MP4, MOV, GIF or WebM. MOV and WebM can keep a transparent background. Needs <a href="https://ffmpeg.org">FFmpeg</a></td></tr>
+  <tr><td><b>Code</b></td><td>React, SwiftUI, HTML and Svelte. Shader layers export as still pictures</td></tr>
+  <tr><td><b>Files</b></td><td>SVG, PNG, WebP, PDF and design tokens</td></tr>
+</table>
+
+<p align="center">
+  <a href="https://atomic.cello.design/assets/film/atomic-film.mp4"><img src=".github/readme/film.webp" width="100%" alt="Watch the Atomic film, 1 minute 18 seconds."></a>
+</p>
 
 ## Use it with an agent
 
@@ -72,3 +110,5 @@ Bug reports and small, focused pull requests are welcome. Start with [CONTRIBUTI
 ## License
 
 Atomic is [MIT licensed](LICENSE). Bundled fonts, libraries and pictures keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [PROVENANCE.md](PROVENANCE.md).
+
+<p align="center">Designed and built by Cello + agents</p>
