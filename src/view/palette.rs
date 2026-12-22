@@ -1178,7 +1178,7 @@ mod tests {
 
     #[test]
     fn every_palette_entry_has_its_own_handler() {
-        let source = include_str!("palette.rs");
+        let source = include_str!("palette.rs").replace("\r\n", "\n");
         let start = source.find("pub(crate) fn execute(").unwrap();
         let handlers = &source[start..start + source[start..].find("\n}\n").unwrap()];
         for item in catalog() {

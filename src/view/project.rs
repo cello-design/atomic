@@ -1419,6 +1419,7 @@ mod tests {
         switch_page(&mut s, "main").unwrap();
         assert_eq!(s.editor.scene.project_id, new_id);
         assert_eq!(crate::pages::project_id_of(&root), Some(old_id));
+        crate::pages::finish_remembering();
         fs::remove_dir_all(root).unwrap();
     }
 
