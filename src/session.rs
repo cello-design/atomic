@@ -990,8 +990,8 @@ mod tests {
 
         let mut a = Session::with_client_id(&dir.path, "client-a");
         let mut b = Session::with_client_id(&dir.path, "client-b");
-        a.set_lock_ttl(Duration::from_millis(180));
-        b.set_lock_ttl(Duration::from_millis(180));
+        a.set_lock_ttl(Duration::from_millis(1500));
+        b.set_lock_ttl(Duration::from_millis(1500));
         a.enable().unwrap();
         b.enable().unwrap();
 
@@ -999,9 +999,10 @@ mod tests {
         assert!(!b.acquire(id_a));
         assert_eq!(b.lock_owner(id_a).as_deref(), Some("client-a"));
 
-        // Keep renewing via tick past original TTL.
+        // Keep renewing via tick past original TTL. Wide margins: shared CI runners can pause
+        // a test for hundreds of milliseconds.
         for _ in 0..4 {
-            thread::sleep(Duration::from_millis(70));
+            thread::sleep(Duration::from_millis(450));
             let _ = a.tick(1.0, 2.0);
         }
         assert!(!b.acquire(id_a), "renewed lock must stay held");
