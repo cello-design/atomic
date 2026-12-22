@@ -110,6 +110,16 @@ See [SECURITY.md](SECURITY.md) for how files, imports and shaders are checked, a
 - Animations export as video, not as code.
 - The Three.js export is a starting point. It doesn't include the whole design.
 
+## Built on open source
+
+Atomic was built with agents running in [T3 Code](https://github.com/pingdotgg/t3code), on top of:
+
+- [Rune](https://github.com/anomalyco/rune) for the native UI
+- [wgpu](https://github.com/gfx-rs/wgpu) and [Vello](https://github.com/linebender/vello) for drawing
+- [Taffy](https://github.com/DioxusLabs/taffy) for layout
+- [Parley](https://github.com/linebender/parley), [Skrifa](https://github.com/googlefonts/fontations) and [Kurbo](https://github.com/linebender/kurbo) for text and curves
+- [Paper Shaders](https://github.com/paper-design/shaders) and [GLSL Studies](https://github.com/gokayfem/glsl-studies), which some of the shaders are adapted from
+
 ## Contributing
 
 Bug reports and small, focused pull requests are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md), and [AGENTS.md](AGENTS.md) if you or your agent will change the code.
