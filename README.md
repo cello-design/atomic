@@ -74,6 +74,7 @@ You need a recent stable Rust (we build with 1.99), and:
 
 - **Mac:** Xcode Command Line Tools (`xcode-select --install`)
 - **Windows:** Visual Studio Build Tools with the C++ workload
+- **Linux (testing, not stable yet):** a C compiler, a Vulkan driver and a Wayland desktop
 
 ```bash
 cargo test
@@ -100,6 +101,7 @@ See [SECURITY.md](SECURITY.md) for how files, imports and shaders are checked, a
 
 - The Windows download isn't signed yet, so Windows may warn you before it opens.
 - Mac builds are for Apple Silicon.
+- Linux is ready to test, but it isn't stable yet and there's no download. It builds from source and opens on Wayland desktops, but not on X11. If you try it, please [tell us what breaks](https://github.com/cello-design/atomic/issues).
 - Animations export as video, not as code.
 - The Three.js export is a starting point. It doesn't include the whole design.
 
