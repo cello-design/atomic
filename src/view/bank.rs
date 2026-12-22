@@ -155,7 +155,7 @@ fn pin(s:&mut State,index:usize){
 
 pub(super) fn open(s:&mut State,tx:&mut Tx){
     if s.editor.interacting(){return}
-    s.shell.popup=None;s.shell.tip=None;s.shell.settings=false;s.shell.home.open=false;
+    s.shell.popup=None;s.shell.settings=false;s.shell.home.open=false;
     s.editor.page.comments.open=false;s.editor.ask=false;
     s.editor.page.bank.open=true;
     tx.blur();tx.instant();
@@ -181,10 +181,11 @@ pub(super) fn capture(s:&mut State,k:&KeyEvent,tx:&mut Tx)->bool{
     false
 }
 fn files(s:&mut State){
-    if let Some(files)=rfd::FileDialog::new().set_title("Stage reference files")
-        .add_filter("Images or design tokens",EXTENSIONS).select_files(){
+    let dialog = rfd::FileDialog::new().set_title("Stage reference files")
+        .add_filter("Images or design tokens",EXTENSIONS);
+    crate::headless::ask(s, dialog, |d| d.select_files(), move |s, files| {
         s.editor.page.bank.queue(files.into_iter().map(Input::Local));
-    }
+    });
 }
 pub(super) fn add_images(s:&mut State){files(s);}
 pub(super) fn try_samples_now(s:&mut State){

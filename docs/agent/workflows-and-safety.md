@@ -27,7 +27,7 @@ Agents and humans have opposite failure modes: humans need quiet canvas freedom 
 - Manual GUI edits auto-pin changed properties (`Node.tastePins.props`). Direct `atomic_edit` writes to `main` fail closed with `TASTE_PINNED` instead of overwriting human choices.
 - Pass `branch: "<slug>"` and `provenance` on `atomic_edit` to stage proposals in `.atomic-branches/<slug>.json`, and manage them via `atomic_branch` (`list | diff | accept | dismiss`).
 - Use `atomic_flow_inspect`, `atomic_flow_edit`, and `atomic_flow_attach_captures` to maintain `flow.json` and export standalone `journey.html` snapshots.
-- Use `atomic_source_search`, `atomic_source_import`, and `atomic_inbox_pull` so every sourced reference writes a mandatory `.source-map.json` provenance sidecar.
+- Use `atomic_source_search` and `atomic_source_import` so every sourced reference writes a mandatory `.source-map.json` provenance sidecar.
 
 ## 6. Rollback & Live Window Sync
 - Every committed `atomic_edit` writes a checkpoint to `.atomic-history/` and hot-reloads cleanly into any open Atomic desktop window (in 1 Undo step when the window is clean, or notifies without stomping when unsaved edits exist).

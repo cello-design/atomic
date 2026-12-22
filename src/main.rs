@@ -57,6 +57,7 @@ mod receipt;
 mod recent;
 mod diagnostics;
 mod headless;
+mod history;
 mod vault;
 mod reconcile;
 mod references;
@@ -64,7 +65,6 @@ mod scene;
 mod session;
 mod shader_guard;
 mod shaders;
-mod shelf;
 mod skills;
 mod slate;
 mod starter_layouts;
@@ -96,7 +96,6 @@ struct Cli {
     scene: Option<String>,
     export: Option<PathBuf>,
     export_motion_manifest: Option<PathBuf>,
-    publish: Option<bool>,
     scale: f64,
     clear: bool,
     shimmer: bool,
@@ -122,7 +121,6 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Cli, String> {
         scene: None,
         export: None,
         export_motion_manifest: None,
-        publish: None,
         scale: 1.,
         clear: false,
         shimmer: false,
@@ -146,8 +144,6 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Cli, String> {
             "--headless-png" => cli.png = Some(value("--headless-png")?),
             "--tree" => cli.tree = Some(value("--tree")?),
             "--size" => cli.size = value("--size")?,
-            "--tabor-check" => cli.publish = Some(true),
-            "--tabor-sync" => cli.publish = Some(false),
             "--export" => cli.export = Some(value("--export")?.into()),
             "--export-motion-manifest" => {
                 cli.export_motion_manifest = Some(value("--export-motion-manifest")?.into())
@@ -196,10 +192,7 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     if !(0.01..=16.).contains(&cli.scale) {
         return Err("Scale must be between 0.01 and 16".into());
     }
-    if cli.publish.is_some() && cli.export.is_some() {
-        return Err("Choose Tabor or file export".into());
-    }
-    if (cli.export.is_some() || cli.publish.is_some())
+    if cli.export.is_some()
         && (cli.png.is_some()
             || cli.scene.is_some()
             || !cli.path.ends_with("atomic.json")
@@ -209,7 +202,6 @@ fn parse(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     }
     if cli.wgsl.is_some()
         && (cli.selection.is_none()
-            || cli.publish.is_some()
             || cli.flat
             || cli.mono
             || cli.end.is_some())
@@ -330,7 +322,7 @@ fn main() -> ExitCode {
                         raw
                     };
                     if !allow_lint_errors {
-                        let manifest = pages::load_manifest(&root);
+                        let manifest = pages::read_manifest(&root)?;
                         let mut failures: Vec<String> = Vec::new();
                         for page in &manifest.pages {
                             if page.kind == pages::PageKind::Board {
@@ -369,7 +361,8 @@ fn main() -> ExitCode {
                         }
                     }
                     let rev = vault::push_project(&cfg, &root, provider_opt.as_deref())?;
-                    Ok(format!("Pushed {} -> rev {rev}", root.display()))
+                    let note = vault::take_note(&root).map(|n| format!("\n{n}")).unwrap_or_default();
+                    Ok(format!("Pushed {} -> rev {rev}{note}", root.display()))
                 }
                 "pull" => {
                     let pid = std::env::args()
@@ -386,8 +379,9 @@ fn main() -> ExitCode {
                             vault::local_target_dir_for(&cfg, summary)
                         }
                     };
-                    let (file, rev) = vault::pull_project(&cfg, &pid, &target)?;
-                    Ok(format!("Pulled rev {rev} -> {}", file.display()))
+                    let (file, rev, note) = vault::pull_project(&cfg, &pid, &target)?;
+                    let note = note.map(|n| format!("\n{n}")).unwrap_or_default();
+                    Ok(format!("Pulled rev {rev} -> {}{note}", file.display()))
                 }
                 _ => Err("Usage: atomic --vault <index|push <dir>|pull <projectId> [dir]>".into()),
             }
@@ -571,7 +565,7 @@ fn main() -> ExitCode {
     }
     let initial = match cli.scene.as_deref() {
         Some(
-            "flows" | "branches" | "alternative" | "compare" | "text-selection" | "multi-selection" | "settings-projects" | "settings-export" | "settings-keys" | "settings-devices" | "settings-publish" | "settings-help" | "system" | "moodboard" | "exports" | "versions" | "ask" | "shortcuts" | "hover"
+            "flows" | "branches" | "alternative" | "compare" | "text-selection" | "multi-selection" | "settings-projects" | "settings-export" | "settings-keys" | "settings-devices" | "settings-help" | "system" | "moodboard" | "exports" | "versions" | "ask" | "shortcuts" | "hover"
             | "gradient" | "inspect" | "finish" | "layout" | "light" | "wheel" | "clearance" | "search" | "settings" | "chat" | "act" | "review" | "comments" | "bank" | "intake" | "home"
             | "threads" | "projects" | "context" | "workspaces" | "shapes" | "xray",
         ) => cli.scene.take(),
@@ -580,7 +574,6 @@ fn main() -> ExitCode {
     let has_sibling_atomic = cli.path.with_file_name("atomic.json").is_file();
     let canvas = deep_link.is_some()
         || cli.export.is_some()
-        || cli.publish.is_some()
         || (cli.scene.is_none()
             && (has_sibling_atomic
                 || cli.path == view::default_path()
@@ -590,6 +583,7 @@ fn main() -> ExitCode {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.eq_ignore_ascii_case("atomic.json"))));
     let launch_to_home = raw_args.is_empty() && cli.png.is_none() && initial.is_none();
+    let mut resumed = false;
     if canvas {
         if cli.path == view::default_path() {
             // If launching without a specific project, prefer the most recent existing project
@@ -600,6 +594,8 @@ fn main() -> ExitCode {
             if let Some(mut last) = latest_recent {
                 last.set_file_name("style.json");
                 cli.path = last;
+                // Atomic picked this project, not the person: a damaged one must not stop the app.
+                resumed = launch_to_home;
             } else {
                 let root = std::env::var_os("USERPROFILE")
                     .or_else(|| std::env::var_os("HOME"))
@@ -615,7 +611,9 @@ fn main() -> ExitCode {
         && std::env::args_os().len() == 1
         && !cli.path.exists()
         && !cli.path.with_file_name("atomic.json").exists();
-    let mut state = if cli.path.exists() {
+    let mut state = if resumed {
+        view::navigation::resume(&cli.path)
+    } else if cli.path.exists() {
         match pack::Document::open(&cli.path) {
             // Never open a broken file into an editor whose Save would overwrite it.
             Err(e) => {
@@ -638,7 +636,7 @@ fn main() -> ExitCode {
         )
     };
 
-    if canvas {
+    if canvas && !resumed {
         if cli.export.is_some() && !cli.path.with_file_name("atomic.json").is_file() {
             eprintln!("The canvas file does not exist");
             return ExitCode::FAILURE;
@@ -672,24 +670,6 @@ fn main() -> ExitCode {
             eprintln!("{err}");
             return ExitCode::FAILURE;
         }
-    }
-    if let Some(check) = cli.publish {
-        let root = cli.path.parent().unwrap();
-        let scene = &state.editor.scene;
-        let p = &state.doc.pack;
-        let result = article::refresh(root, scene, p)
-            .and_then(|_| shelf::refresh(root, scene, p))
-            .and_then(|_| shelf::sync(root, &scene.project_id, check));
-        return match result {
-            Ok(msg) => {
-                println!("{msg}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
-            }
-        };
     }
     if let Some(ctx_path) = cli.slate_context.as_deref() {
         match slate::SlateContext::load(ctx_path) {
@@ -790,7 +770,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if cli.png.is_none() && !state.editor.file.as_os_str().is_empty() {
+    if cli.png.is_none() && (resumed || !state.editor.file.as_os_str().is_empty()) {
         view::navigation::initialize(&mut state);
     }
     if let Some(req) = deep_link {
@@ -825,6 +805,11 @@ fn main() -> ExitCode {
 
     #[cfg(windows)]
     rune::set_app_icon_resource(1);
+    // Matches tools/linux/design.cello.atomic.desktop, which is where a Linux desktop finds the icon.
+    #[cfg(target_os = "linux")]
+    rune::set_app_id("design.cello.atomic");
+    #[cfg(target_os = "linux")]
+    headless::listen_for_dialogs();
 
     if cli.png.is_some() {
         return match native_app(state).args(rune_args).try_run().and_then(|_| headless::finish()) {
@@ -942,7 +927,7 @@ fn run_isometric_cli(args: &[String]) -> Result<(), String> {
             p.join("atomic.json")
         }
     });
-    let (mut scene, pack) = if let Some(ref pf) = project_file {
+    let (mut scene, mut pack) = if let Some(ref pf) = project_file {
         let (s, d) = mcp::load_project(pf)?;
         (s, d.pack)
     } else {
@@ -953,6 +938,17 @@ fn run_isometric_cli(args: &[String]) -> Result<(), String> {
         };
         (scene::Scene::default(), p)
     };
+
+    // An existing branch is drawn on, not replaced by a copy of the page.
+    let mut branch_lock = None;
+    if let (Some(pf), Some(raw_b)) = (&project_file, &branch) {
+        let root = pf.parent().unwrap_or_else(|| Path::new("."));
+        let bid = branches::sanitize_branch_id(raw_b)?;
+        branch_lock = Some(branches::lock(root)?);
+        if let Some(bf) = branches::load_existing(root, &bid)? {
+            (scene, pack) = (bf.scene, bf.style);
+        }
+    }
 
     let is_svg = input_path
         .extension()
@@ -991,7 +987,7 @@ fn run_isometric_cli(args: &[String]) -> Result<(), String> {
     let mut checkpoint: Option<String> = None;
     if let Some(ref pf) = project_file {
         let root = pf.parent().unwrap_or_else(|| Path::new("."));
-        if let Some(ref raw_b) = branch {
+        if let (Some(raw_b), Some(lock)) = (&branch, branch_lock.take()) {
             let bid = branches::sanitize_branch_id(raw_b)?;
             let bf = branches::BranchFile {
                 schema_version: 1,
@@ -1009,7 +1005,7 @@ fn run_isometric_cli(args: &[String]) -> Result<(), String> {
                 taste_conflicts: Vec::new(),
                 updated_at_ms: branches::now_ms(),
             };
-            saved_branch = Some(branches::save_branch(root, &bf)?.display().to_string());
+            saved_branch = Some(branches::save_branch_locked(root, &bf, &lock)?.display().to_string());
         } else if save {
             checkpoint = Some(mcp::commit_project(pf, &scene, &pack, "cli-isometric")?);
         }
@@ -1088,6 +1084,24 @@ mod cli_tests {
 
     fn args(v: &[&str]) -> Result<Cli, String> {
         parse(v.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn an_isometric_drawing_is_added_to_an_existing_branch() {
+        let dir = std::env::temp_dir().join(format!("atomic-iso-branch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = dir.join("atomic.json");
+        crate::mcp::commit_project(&project, &crate::scene::Scene::default(), &crate::pack::editorial_warm(), "saved").unwrap();
+        let svg = dir.join("a.svg");
+        std::fs::write(&svg, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'><path d='M0 0H20V20H0Z' fill='#334455'/></svg>").unwrap();
+        let draw = |name: &str| {
+            let args = [svg.to_str().unwrap(), "--project", dir.to_str().unwrap(), "--branch", "idea", "--frame-name", name];
+            crate::run_isometric_cli(&args.map(str::to_owned)).unwrap();
+            crate::branches::load_branch(&dir, "idea").unwrap().scene.order.len()
+        };
+        let first = draw("One");
+        assert_eq!(draw("Two"), first * 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -111,7 +111,6 @@ pub(crate) fn start(s: &mut State) {
         skills_dir_display,
     };
     s.shell.popup = None;
-    s.shell.tip = None;
     s.shell.palette.close();
 }
 
@@ -701,7 +700,7 @@ pub(crate) fn overlay(s: &State, win_w: f32, win_h: f32) -> El {
             let mode = s.shell.prefs.decision_mode;
             col()
                 .gap(10.)
-                .child(decision_card(
+                .children(navigation::has_hosted_pass(s).then(|| decision_card(
                     "onboarding-decision-hosted",
                     "Managed review",
                     None,
@@ -716,7 +715,7 @@ pub(crate) fn overlay(s: &State, win_w: f32, win_h: f32) -> El {
                         set_decision_mode(s, DecisionComputeMode::Hosted);
                         tx.instant();
                     },
-                ))
+                )))
                 .child(decision_card(
                     "onboarding-decision-byo",
                     "Use my API key",
@@ -1039,6 +1038,9 @@ mod tests {
         rt.pointer_up(nx, ny);
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.state.shell.onboarding.step, 2);
+        assert!(rt.find("onboarding-decision-hosted").is_none(), "hidden until a pass is set up");
+        rt.update(|s, _| s.shell.setup.hosted = true);
+        rt.frame(1.0 / 60.0);
         assert!(rt.find("onboarding-decision-hosted").is_some());
         assert!(rt.find("onboarding-decision-byo").is_some());
         assert!(rt.find("onboarding-decision-off").is_some());

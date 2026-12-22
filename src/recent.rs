@@ -186,6 +186,12 @@ pub(crate) fn parse_atomic_url(raw: &str) -> Result<OpenRequest, String> {
     } else {
         raw_path.as_str()
     };
+    // Checked before anything touches the disk: on Windows, only looking at `\\server\share` contacts
+    // that server.
+    let slashes = cleaned.trim_start().bytes().take_while(|b| matches!(b, b'/' | b'\\')).count();
+    if slashes > 1 || crate::encoding::is_unc_or_device_path(Path::new(cleaned)) {
+        return Err("Atomic links can't open network folders. Copy the project to this computer first.".into());
+    }
     let resolved = resolve_project_atomic_json(Path::new(cleaned));
     Ok(OpenRequest {
         path: resolved,
@@ -589,7 +595,7 @@ pub(crate) fn recent_id_key(path: &Path) -> String {
     }
 }
 
-fn is_safe_project_id(id: &str) -> bool {
+pub(crate) fn is_safe_project_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && id
@@ -1894,6 +1900,10 @@ mod tests {
         let proto_url = format!("{url}&proto=1");
         assert!(parse_atomic_url(&proto_url).unwrap().proto);
         assert!(parse_atomic_url("https://example.com").is_err());
+        for path in [r"\\server\share", "//server/share", r"/\server\share", "%5C%5Cserver%5Cshare", r"\\?\UNC\server\share"] {
+            let refused = parse_atomic_url(&format!("atomic://open?path={path}")).unwrap_err();
+            assert!(refused.contains("network folders"), "{path}: {refused}");
+        }
     }
 
     #[test]

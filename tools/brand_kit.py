@@ -17,9 +17,6 @@ with TemporaryDirectory(dir=out) as folder:
     project=kit/'Project'
     project.parent.mkdir(exist_ok=False)
     run('--atomic-logo', project)
-    for item in (project/'.atomic-generated').iterdir():
-        if item.name.startswith('tabor-design-system'):
-            item.unlink()
     for lock in project.rglob("*.lock"):
         lock.unlink()
     for part in ["SVG", "Icons", "PNG", "Kit","Print"]:
@@ -31,7 +28,7 @@ with TemporaryDirectory(dir=out) as folder:
         shutil.copy2(project/f'{name}.pdf',kit/'Print'/f'{name}.pdf')
     shutil.copy2(project/'tokens.json',kit/'Kit/tokens.json')
     shutil.copy2(project/'style.json',kit/'Kit/style.json')
-    (kit/'Design system.html').write_text((project/'.atomic-generated/design-system.html').read_text().replace('./tabor-study.json', './Project/.atomic-generated/tabor-study.json'))
+    shutil.copy2(project/'.atomic-generated/design-system.html',kit/'Design system.html')
     shutil.copy2(project/'.atomic-generated/stylescape.svg',kit/'stylescape.svg')
     for name, sizes in [('Atomic',[512,1024,2048]),('Compact',[16,24,32,48,64,128,256,512,1024]),('Reverse',[512,1024]),('App icon',[1024])]:
         for px in sizes:
@@ -47,7 +44,7 @@ with TemporaryDirectory(dir=out) as folder:
         assert path.suffix not in ('.lock','.exe') and '.atomic-session' not in path.parts
         if path.suffix in ('.json','.svg','.html','.tsx','.md'):
             data=path.read_text().lower()
-            assert not any(key in data for key in ('/mnt/c/','/home/','c:\\users','/users/','tail96d','wsl.exe')),path
+            assert not any(key in data for key in ('/mnt/c/','/home/','c:\\users','/users/','.ts.net','wsl.exe')),path
     (kit/'SHA256SUMS').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(kit).as_posix()}\n' for p in files))
     archive=stage/'verified.zip'
     with ZipFile(archive,'w',compression=ZIP_DEFLATED,compresslevel=9) as z:

@@ -237,16 +237,16 @@ const CATALOG: &[PaletteItem] = &[
     // Exports
     PaletteItem {
         id: "export.canvas",
-        title: "Export canvas",
-        subtitle: "Render PNG, SVG, or HTML from active view",
+        title: "Export canvas…",
+        subtitle: "Open Exports with the whole canvas chosen",
         category: PaletteCategory::Exports,
         shortcut: Some("Mod E"),
         keywords: "png svg html render save",
     },
     PaletteItem {
         id: "export.selection",
-        title: "Export selection",
-        subtitle: "Export only the currently selected layers",
+        title: "Export selection…",
+        subtitle: "Open Exports with only the selected layers chosen",
         category: PaletteCategory::Exports,
         shortcut: Some("⇧ Mod E"),
         keywords: "png svg slice selection",
@@ -411,10 +411,10 @@ const CATALOG: &[PaletteItem] = &[
     PaletteItem {
         id: "settings.export",
         title: "Export settings",
-        subtitle: "Default scale, Slate driver, and output directory",
+        subtitle: "Preview browser and visual checks",
         category: PaletteCategory::Settings(SettingsCategory::Export),
         shortcut: None,
-        keywords: "preferences scale slate prores png svg",
+        keywords: "preferences scale prores png svg",
     },
     PaletteItem {
         id: "settings.agents",
@@ -633,6 +633,8 @@ pub(crate) struct PaletteState {
     pub query: String,
     pub selected: usize,
     pub category_filter: Option<PaletteCategory>,
+    /// Lists Slate commands. Set from what this computer has when the palette opens.
+    pub slate: bool,
 }
 
 impl PaletteState {
@@ -641,8 +643,9 @@ impl PaletteState {
         Self::default()
     }
 
-    pub(crate) fn open(&mut self) {
+    pub(crate) fn open(&mut self, slate: bool) {
         self.open = true;
+        self.slate = slate;
         self.query.clear();
         self.selected = 0;
         self.category_filter = None;
@@ -677,6 +680,9 @@ impl PaletteState {
             .iter()
             .enumerate()
             .filter_map(|(idx, item)| {
+                if !self.slate && item.id == "export.slate_mov" {
+                    return None;
+                }
                 if let Some(cat) = self.category_filter
                     && item.category != cat
                 {
@@ -774,9 +780,15 @@ impl PaletteState {
 pub(crate) fn execute(s: &mut State, id: &str, tx: &mut Tx) {
     use editor::controls::Tool;
     s.shell.palette.close();
+    if s.shell.no_tabs && !id.starts_with("app.") && !id.starts_with("settings.") {
+        s.status = "Open a project first".into();
+        s.tone = Tone::Quiet;
+        return;
+    }
     if s.editor.tab == workspace::Tab::Design && s.editor.branch_preview.is_some()
         && (id.starts_with("tool.") || id.starts_with("layer.") || id.starts_with("component.")
-            || (id.starts_with("style.") && id != "style.open")) {
+            || (id.starts_with("style.") && id != "style.open"))
+        || s.editor.branch_preview.is_some() && (id.starts_with("vessel.") || id.starts_with("shader.")) {
         s.status = "Return to Main to edit".into();
         return;
     }
@@ -802,13 +814,53 @@ pub(crate) fn execute(s: &mut State, id: &str, tx: &mut Tx) {
             editor::report(s, r);
         }
         "tool.autolayout" => editor::layout::change_flow(s, Some(crate::arrangement::Flow::default())),
-        "export.canvas" | "export.selection" | "export.slate_mov" | "export.tokens" => {
+        "shader.light" | "shader.rehearsal" | "shader.alloy" | "shader.prism" | "shader.flare" => {
+            if s.editor.tab != workspace::Tab::Design {
+                workspace::switch(s, workspace::Tab::Design);
+            }
+            match id {
+                "shader.light" => editor::toggle_light(s),
+                "shader.rehearsal" => editor::toggle_rehearsal(s, tx),
+                "shader.alloy" => editor::audition_finish(s, crate::finish::Finish::Alloy),
+                "shader.prism" => editor::audition_finish(s, crate::finish::Finish::Prism),
+                _ => editor::audition_finish(s, crate::finish::Finish::Flare),
+            }
+        }
+        "export.canvas" => {
+            s.editor.selected_only = false;
             workspace::switch(s, workspace::Tab::Exports);
         }
+        "export.selection" => {
+            if s.editor.sel.is_some() {
+                s.editor.selected_only = true;
+                workspace::switch(s, workspace::Tab::Exports);
+            } else {
+                s.status = "Select the layers to export first".into();
+                s.tone = Tone::Quiet;
+            }
+        }
+        "export.slate_mov" => {
+            workspace::switch(s, workspace::Tab::Exports);
+            let via_pc = s.editor.peer.as_ref().is_some_and(|p| p.is_client());
+            workspace::request_slate_guarded(s, true, via_pc);
+        }
+        "export.tokens" => editor::output_file(s, "json"),
+        "vessel.landing_poster" => insert_vessel(s, "vessel-landing-poster", "Landing Poster"),
+        "vessel.landing_data_field" => insert_vessel(s, "vessel-landing-data-field", "Landing Data Field"),
+        "vessel.landing_split_lab" => insert_vessel(s, "vessel-landing-split-lab", "Landing Split Lab"),
+        "vessel.landing_panorama" => insert_vessel(s, "vessel-landing-panorama", "Landing Panorama"),
+        "vessel.landing_ledger" => insert_vessel(s, "vessel-landing-ledger", "Landing Ledger"),
+        "branches.sync_libraries" => workspace::pull_libraries(s),
         "component.create" => editor::controls::create_component_action(s),
         "branches.open" => workspace::switch(s, workspace::Tab::Versions),
-        "lint.xray" | "lint.run" => {
+        "lint.xray" => {
             s.editor.xray_lint = !s.editor.xray_lint;
+        }
+        "lint.run" => {
+            workspace::switch(s, workspace::Tab::Design);
+            s.editor.xray_lint = true;
+            let pack = s.pack().clone();
+            s.editor.refresh_audit_now(&pack);
         }
         "preview.inspect" => {
             s.editor.inspect();
@@ -820,12 +872,12 @@ pub(crate) fn execute(s: &mut State, id: &str, tx: &mut Tx) {
         "preview.focus" => {
             s.shell.focus_mode = !s.shell.focus_mode;
         }
-        "board.open" | "board.sticky" | "board.section" | "board.connect" | "board.fit" => {
-            workspace::switch(s, workspace::Tab::Mood);
-        }
-        "flows.open" | "flows.add_frame" | "flows.add_check" | "flows.export_html" => {
-            workspace::switch(s, workspace::Tab::Flows);
-        }
+        "board.open" => workspace::switch(s, workspace::Tab::Mood),
+        "board.sticky" | "board.section" | "board.connect" | "board.fit" => board::command(s, id),
+        "flows.open" => workspace::switch(s, workspace::Tab::Flows),
+        "flows.add_frame" => flows::add_step(s, false),
+        "flows.add_check" => flows::add_step(s, true),
+        "flows.export_html" => editor::output_file(s, "journey_html"),
         "style.open" => workspace::switch(s, workspace::Tab::System),
         "style.halation" => s.apply(Nudge::SetShader(ShaderPreset::FilmHalation)),
         "style.riso" => s.apply(Nudge::SetShader(ShaderPreset::Risograph)),
@@ -833,7 +885,7 @@ pub(crate) fn execute(s: &mut State, id: &str, tx: &mut Tx) {
         "style.ink_wash" => s.apply(Nudge::SetShader(ShaderPreset::InkWash)),
         "style.dither" => s.apply(Nudge::SetShader(ShaderPreset::DitherBayer)),
         "style.export_raea_baku" => s.export(),
-        "bank.open" => bank::preview(s, false),
+        "bank.open" => bank::open(s, tx),
         "agent.ask" => navigation::toggle_ask(s, tx),
         "settings.general" => navigation::open_settings_section(s, SettingsCategory::General, tx),
         "settings.appearance" => navigation::open_settings_section(s, SettingsCategory::Appearance, tx),
@@ -868,11 +920,18 @@ pub(crate) fn execute(s: &mut State, id: &str, tx: &mut Tx) {
             }
         },
         _ => {
-            s.status = format!("Ran command: {id}");
-            s.tone = Tone::Quiet;
+            s.status = format!("This command is not available: {id}");
+            s.tone = Tone::Bad;
         }
     }
     tx.instant();
+}
+
+fn insert_vessel(s: &mut State, id: &'static str, title: &'static str) {
+    if s.editor.tab != workspace::Tab::Design {
+        workspace::switch(s, workspace::Tab::Design);
+    }
+    editor::controls::insert_vessel_action(s, id, title);
 }
 
 /// Reusable Rune overlay view for the searchable 20/80 Command Palette.
@@ -905,7 +964,7 @@ pub(crate) fn overlay(state: &PaletteState, win_w: f32, win_h: f32) -> El {
         .border(1., c(chrome::MODAL_EDGE))
         .child(chrome::glyph(chrome::SEARCH, DIM))
         .child(query_display.grow(1.).min_w(0.).truncate())
-        .child(mono(format!("{}/{}", items.len(), CATALOG.len()), 11.5, DIM))
+        .child(mono(format!("{}/{}", items.len(), CATALOG.len() - usize::from(!state.slate)), 11.5, DIM))
         .child(
             mono(keymap::command_palette_keys(), 11.5, chrome::KBD_INK)
                 .fill(c(chrome::KBD_BG))
@@ -1018,6 +1077,7 @@ pub(crate) fn overlay(state: &PaletteState, win_w: f32, win_h: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Scene;
 
     #[test]
     fn catalog_covers_all_core_and_seven_settings_categories() {
@@ -1052,7 +1112,11 @@ mod tests {
     #[test]
     fn filtering_is_case_insensitive_and_supports_multi_token_queries() {
         let mut st = PaletteState::new();
-        st.open();
+        st.open(false);
+        assert_eq!(st.filtered_items().len(), catalog().len() - 1);
+        st.set_query("slate");
+        assert!(st.filtered_items().is_empty(), "no Slate commands without Slate");
+        st.open(true);
         assert_eq!(st.filtered_items().len(), catalog().len());
 
         // Case-insensitive substring (ranks title match ahead of keyword-only match)
@@ -1084,7 +1148,7 @@ mod tests {
         let mut st = PaletteState::new();
         assert_eq!(st.handle_key(PaletteKey::Down), PaletteOutcome::None);
 
-        st.open();
+        st.open(false);
         st.set_query("audition material");
         let count = st.filtered_items().len();
         assert_eq!(count, 3);
@@ -1105,11 +1169,79 @@ mod tests {
         assert!(st.query.is_empty());
 
         // Escape closes and clears query.
-        st.open();
+        st.open(false);
         st.set_query("lint");
         assert_eq!(st.handle_key(PaletteKey::Escape), PaletteOutcome::Closed);
         assert!(!st.open);
         assert!(st.query.is_empty());
+    }
+
+    #[test]
+    fn every_palette_entry_has_its_own_handler() {
+        let source = include_str!("palette.rs");
+        let start = source.find("pub(crate) fn execute(").unwrap();
+        let handlers = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        for item in catalog() {
+            assert!(
+                handlers.contains(&format!("\"{}\" =>", item.id))
+                    || handlers.contains(&format!("\"{}\" |", item.id)),
+                "{} has no handler",
+                item.id
+            );
+        }
+    }
+
+    #[test]
+    fn commands_do_what_their_names_say() {
+        let dir = std::env::temp_dir().join(format!("atomic-palette-run-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = State::new(Document::new(&dir.join("style.json"), editorial_warm()), false);
+        editor::open(&mut state, dir.join("atomic.json")).unwrap();
+        state.editor.scene = Scene::default();
+        state.editor.sel = None;
+        let art = state.editor.scene.add(crate::scene::Node::new("Circle", 0., 0.));
+        state.editor.reset();
+        let env = rune::Env { system_dark: true, scale: 1.0 };
+        let mut rt = rune::Runtime::new(state, super::view, (1280.0, 820.0), env);
+        rt.frame(0.0);
+        let mut run = |id: &'static str, select: bool| {
+            rt.update(|s, tx| {
+                if select {
+                    s.editor.select_ids(vec![art]);
+                }
+                execute(s, id, tx)
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(!s_failed(&rt.state), "{id}: {}", rt.state.status);
+            let e = &rt.state.editor;
+            (e.tab, e.scene.nodes[art].finish, e.scene.nodes.len(), e.flow_cache.as_ref().map_or(0, |f| f.nodes.len()))
+        };
+        use crate::finish::Finish;
+        assert_eq!(run("shader.alloy", true).1, Finish::Alloy);
+        assert_eq!(run("shader.prism", true).1, Finish::Prism);
+        assert_eq!(run("shader.flare", true).1, Finish::Flare);
+        let mut layers = run("shader.light", true).2;
+        for id in [
+            "vessel.landing_poster",
+            "vessel.landing_data_field",
+            "vessel.landing_split_lab",
+            "vessel.landing_panorama",
+            "vessel.landing_ledger",
+        ] {
+            let now = run(id, false).2;
+            assert!(now > layers, "{id} added nothing");
+            layers = now;
+        }
+        let (tab, _, _, steps) = run("flows.add_frame", false);
+        assert_eq!((tab, steps), (workspace::Tab::Flows, 1));
+        assert_eq!(run("flows.add_check", false).3, 2);
+        run("board.sticky", false);
+        assert_eq!(rt.state.status, "Click the board to add a sticky note");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn s_failed(s: &State) -> bool {
+        s.tone == Tone::Bad
     }
 
     #[test]
@@ -1119,7 +1251,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut state = State::new(Document::new(&dir.join("style.json"), editorial_warm()), false);
         editor::open(&mut state, dir.join("atomic.json")).unwrap();
-        state.shell.palette.open();
+        state.shell.palette.open(false);
         state.shell.palette.set_query("Open Flows");
 
         let env = rune::Env { system_dark: true, scale: 1.0 };

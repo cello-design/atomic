@@ -22,6 +22,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// The hook runs in the project folder, and `cmd.exe` normally looks there for programs before it
+/// looks in PATH. The variable turns that off, so a project can't bring its own `claude.exe`.
+fn windows_hook_command(hook: &str) -> std::process::Command {
+    let mut c = std::process::Command::new("cmd.exe");
+    c.args(["/C", hook]).env("NoDefaultCurrentDirectoryInExePath", "1");
+    c
+}
+
 const MAX_REPLY_BYTES: u64 = 512 * 1024;
 const REPLY_GRACE: Duration = Duration::from_millis(500);
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -379,14 +387,12 @@ fn send(s: &mut State, kind: RunKind) {
                 let req_path = file.clone();
                 let reply_path = folder.join("reply.json");
                 let proj_dir = project_dir.to_path_buf();
-                let atomic_bin = std::env::current_exe().ok();
+                let atomic_bin = crate::updater::app_exe().ok();
                 let mut cmd = if cfg!(windows) {
                     // Never interpolate untrusted project paths into cmd.exe /C arguments;
                     // pass request/reply/project paths exclusively via environment variables
                     // and current_dir to prevent shell metacharacter injection.
-                    let mut c = std::process::Command::new("cmd.exe");
-                    c.args(["/C", &hook]);
-                    c
+                    windows_hook_command(&hook)
                 } else {
                     let mut c = std::process::Command::new("sh");
                     c.args(["-c", &hook, "atomic-hook"]);
@@ -1124,6 +1130,15 @@ mod tests {
         let mut s = State::new(doc, style.exists());
         editor::open(&mut s, dir.join("atomic.json")).unwrap();
         s
+    }
+
+    #[test]
+    fn windows_hook_does_not_run_programs_from_the_project() {
+        let cmd = windows_hook_command("claude --print");
+        let set = cmd.get_envs().any(|(k, v)| {
+            k == "NoDefaultCurrentDirectoryInExePath" && v.is_some_and(|v| v == "1")
+        });
+        assert!(set, "cmd.exe would look in the project folder first");
     }
 
     fn write_reply(p: &Pending, body: &str) {

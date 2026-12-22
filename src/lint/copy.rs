@@ -598,7 +598,7 @@ pub(super) fn detect_prompt_leak_in_context(text: &str, in_technical_doc: bool) 
         return Some("authoring instruction or assistant preamble");
     }
     // Always-blocked internal prompt/harness/tool-routing leaks (even in technical docs unless pinned/declaredBreak).
-    const HARNESS_LEAKS: [(&str, &str); 32] = [
+    const HARNESS_LEAKS: [(&str, &str); 31] = [
         ("third_party_rule", "internal rule identifier leak ('third_party_rule')"),
         ("system_prompt", "internal prompt leak ('system_prompt')"),
         ("developer_prompt", "internal prompt leak ('developer_prompt')"),
@@ -626,7 +626,6 @@ pub(super) fn detect_prompt_leak_in_context(text: &str, in_technical_doc: bool) 
         ("atomic_rollback", "internal MCP tool leak ('atomic_rollback')"),
         ("atomic_source_search", "internal MCP tool leak ('atomic_source_search')"),
         ("atomic_source_import", "internal MCP tool leak ('atomic_source_import')"),
-        ("atomic_inbox_pull", "internal MCP tool leak ('atomic_inbox_pull')"),
         ("atomic_flow_inspect", "internal MCP tool leak ('atomic_flow_inspect')"),
         ("atomic_flow_edit", "internal MCP tool leak ('atomic_flow_edit')"),
         ("decision 2 gate", "internal review tool leak ('decision 2 gate')"),

@@ -1,6 +1,6 @@
 [package]
 name = "atomic"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -70,6 +70,12 @@ strip = "symbols"
 [target.'cfg(target_os = "macos")'.dependencies]
 # This snapshot enables wgpu/metal unconditionally on Apple targets.
 rune = { path = "deps/rune/crates/rune", default-features = false, features = ["metal-backend"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# X11 windows beside Wayland, and the desktop services over D-Bus: dark mode, showing a file in its folder.
+rune = { path = "deps/rune/crates/rune", default-features = false, features = ["dbus", "x11"] }
+# Hears rfd say that no file or message window could open: `headless::listen_for_dialogs`.
+log = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan","dx12"] }

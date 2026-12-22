@@ -3,7 +3,7 @@
 //! Strictly 4 node kinds (`frame`, `capture`, `decision`, `note`), labeled edges (`normal | error`),
 //! collapsible `Branch` groups off the happy-path spine, `nodeAliases` deep links, Design-vs-Built
 //! light/dark capture slots in gitignored `.atomic-captures/`, and a zero-dependency standalone
-//! `journey.html` snapshot exporter for Hive Review Center & Tabor phone review.
+//! `journey.html` snapshot exporter for Hive Review Center & phone review.
 
 use crate::pack::{SaveLock, StylePack, atomic_write};
 use crate::scene::Scene;
@@ -707,19 +707,105 @@ pub(crate) fn load_flow(root: &Path) -> Result<JourneyGraph, String> {
     if !p.is_file() {
         return Ok(JourneyGraph::default());
     }
-    let raw = fs::read_to_string(&p).map_err(|e| format!("Failed reading flow.json: {e}"))?;
+    let raw = crate::encoding::read_limited(&p, crate::encoding::MAX_SIDE_FILE_BYTES)
+        .map_err(|e| format!("Failed reading flow.json: {e}"))?;
     let flow: JourneyGraph =
-        serde_json::from_str(&raw).map_err(|e| format!("Invalid flow.json: {e}"))?;
+        serde_json::from_slice(&raw).map_err(|e| format!("Invalid flow.json: {e}"))?;
     flow.validate()?;
     Ok(flow)
 }
 
+/// Saves `mine`, which started from `base`, without losing what others saved in between. Returns
+/// the flow it wrote, and whether an item both sides changed left a copy of the other version.
+pub(crate) fn save_over(root: &Path, base: &JourneyGraph, mine: &JourneyGraph) -> Result<(JourneyGraph, bool), String> {
+    let lock = SaveLock::acquire(
+        &root.join(".atomic-history"),
+        "Flow not saved. Another Atomic window or agent is saving this project. Your next change tries again.",
+    )?;
+    let path = flow_path(root);
+    let (next, clash, folder) = match load_flow(root) {
+        Ok(theirs) if path.is_file() && theirs != *base => {
+            let (next, clash) = merge(base, mine, &theirs);
+            (next, clash, "conflicts")
+        }
+        Ok(_) => (mine.clone(), false, ""),
+        Err(_) => (mine.clone(), false, "damaged"),
+    };
+    if clash || folder == "damaged" {
+        fs::read(&path)
+            .and_then(|bytes| crate::reconcile::keep_copy(root, folder, "flow.json", &bytes))
+            .map_err(|e| format!("Flow not saved. Could not keep a copy of the flow.json it replaces: {e}"))?;
+    }
+    save_flow_locked(root, &next, &lock)?;
+    Ok((next, clash))
+}
+
+/// `theirs` and `mine` both started from `base`. Mine stays where both changed the same item; true
+/// when something in `theirs` had to give way.
+pub(crate) fn merge(base: &JourneyGraph, mine: &JourneyGraph, theirs: &JourneyGraph) -> (JourneyGraph, bool) {
+    use crate::reconcile::{choose, merge_items};
+    let mut clash = false;
+    let (nodes, a) = merge_items(&base.nodes, &mine.nodes, &theirs.nodes, |n| &n.id);
+    let (edges, b) = merge_items(&base.edges, &mine.edges, &theirs.edges, |e| &e.id);
+    let (branches, c) = merge_items(&base.branches, &mine.branches, &theirs.branches, |b| &b.id);
+    let aliases = |g: &JourneyGraph| g.node_aliases.clone().into_iter().collect::<Vec<_>>();
+    let (aliases, d) = merge_items(&aliases(base), &aliases(mine), &aliases(theirs), |a| &a.0);
+    let mut out = JourneyGraph {
+        schema_version: mine.schema_version.max(theirs.schema_version),
+        title: choose(&base.title, &mine.title, &theirs.title)
+            .unwrap_or_else(|| {
+                clash = true;
+                &mine.title
+            })
+            .clone(),
+        nodes,
+        edges,
+        branches,
+        node_aliases: aliases.into_iter().collect(),
+        script: choose(&base.script, &mine.script, &theirs.script)
+            .unwrap_or_else(|| {
+                clash = true;
+                &mine.script
+            })
+            .clone(),
+    };
+    // A link or alias I made keeps its steps, even when the other side removed one.
+    let ends: Vec<String> = out
+        .edges
+        .iter()
+        .filter(|e| mine.edges.contains(e))
+        .flat_map(|e| [e.from.clone(), e.to.clone()])
+        .chain(out.node_aliases.iter().filter(|(k, v)| mine.node_aliases.get(*k) == Some(v)).map(|(_, v)| v.clone()))
+        .collect();
+    for id in ends {
+        if !out.nodes.iter().any(|n| n.id == id)
+            && let Some(node) = mine.nodes.iter().find(|n| n.id == id)
+        {
+            out.nodes.push(node.clone());
+            clash = true;
+        }
+    }
+    // Theirs to a step I removed can't stay.
+    let ids: HashSet<&str> = out.nodes.iter().map(|n| n.id.as_str()).collect();
+    let all = out.edges.len() + out.node_aliases.len();
+    out.edges.retain(|e| ids.contains(e.from.as_str()) && ids.contains(e.to.as_str()));
+    out.node_aliases.retain(|_, id| ids.contains(id.as_str()));
+    clash |= a || b || c || d || out.edges.len() + out.node_aliases.len() < all;
+    (out, clash)
+}
+
+#[cfg(test)]
 pub(crate) fn save_flow(root: &Path, flow: &JourneyGraph) -> Result<PathBuf, String> {
-    flow.validate()?;
-    let _lock = SaveLock::acquire(
+    let lock = SaveLock::acquire(
         &root.join(".atomic-history"),
         "Another Atomic process is saving flow.json. Retry shortly.",
     )?;
+    save_flow_locked(root, flow, &lock)
+}
+
+/// For callers that took the lock before they read the flow.
+pub(crate) fn save_flow_locked(root: &Path, flow: &JourneyGraph, _lock: &SaveLock) -> Result<PathBuf, String> {
+    flow.validate()?;
     let p = flow_path(root);
     let bytes = serde_json::to_vec_pretty(flow).map_err(|e| e.to_string())?;
     atomic_write(&p, &bytes).map_err(|e| format!("Failed writing flow.json: {e}"))?;
@@ -851,7 +937,7 @@ pub(crate) fn inspect_flow_graph(flow: JourneyGraph, scene: &Scene) -> FlowInspe
     }
 }
 
-const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_CAPTURE_BYTES: u64 = 16 * 1024 * 1024;
 
 fn data_uri(root: &Path, rel: &str) -> Option<String> {
     use std::io::Read as _;
@@ -1218,6 +1304,53 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn flows_merge_by_item_and_mine_wins() {
+        let node = |id: &str, title: &str| FlowNode {
+            id: id.into(), kind: FlowNodeKind::Note, title: title.into(), subtitle: None,
+            frame_uid: None, route: None, x: 0., y: 0., captures: CaptureSlots::default(),
+        };
+        let edge = |id: &str, from: &str, to: &str| FlowEdge {
+            id: id.into(), from: from.into(), to: to.into(), label: String::new(), kind: EdgeKind::Normal,
+        };
+        let mut base = JourneyGraph::default();
+        base.nodes = vec![node("a", "a"), node("b", "b"), node("c", "c")];
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.nodes[0].title = "mine".into();
+        mine.edges.push(edge("m", "a", "b"));
+        theirs.nodes[1].title = "theirs".into();
+        theirs.edges.push(edge("t", "b", "c"));
+        theirs.node_aliases.insert("start".into(), "b".into());
+        theirs.title = "Theirs".into();
+        let (out, clash) = merge(&base, &mine, &theirs);
+        assert!(!clash && out.validate().is_ok());
+        assert_eq!((out.nodes[0].title.as_str(), out.nodes[1].title.as_str()), ("mine", "theirs"));
+        assert_eq!((out.edges.len(), out.node_aliases.len(), out.title.as_str()), (2, 1, "Theirs"));
+
+        // I removed a step they linked to, and they removed one I linked to.
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.nodes.retain(|n| n.id != "c");
+        mine.edges.push(edge("m", "a", "b"));
+        theirs.nodes.retain(|n| n.id != "b");
+        theirs.edges.push(edge("t", "a", "c"));
+        let (out, clash) = merge(&base, &mine, &theirs);
+        assert!(clash && out.validate().is_ok());
+        assert_eq!(out.edges, mine.edges);
+
+        // Both changed one step: mine stays and theirs is kept as a copy.
+        let root = std::env::temp_dir().join(format!("atomic-flow-save-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.nodes[0].title = "mine".into();
+        theirs.nodes[0].title = "theirs".into();
+        save_flow(&root, &theirs).unwrap();
+        assert!(save_over(&root, &base, &mine).unwrap().1);
+        assert_eq!(load_flow(&root).unwrap(), mine);
+        let kept = fs::read_dir(root.join(".atomic-history/conflicts")).unwrap().flatten().next().unwrap();
+        assert_eq!(serde_json::from_slice::<JourneyGraph>(&fs::read(kept.path()).unwrap()).unwrap(), theirs);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

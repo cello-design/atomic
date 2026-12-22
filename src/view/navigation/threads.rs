@@ -133,7 +133,7 @@ fn archive(e: &editor::Editor) -> Option<PathBuf> {
 
 fn persist_entry(e: &editor::Editor, item: &Thread) {
     // Reuse a thread only in its original project. Never serialize prompts or private tasks
-    // into exported artwork, tokens, Tabor pages, or public git trees.
+    // into exported artwork, tokens, or public git trees.
     if let Some(dir) = archive(e)
         && item.owner == e.scene.project_id
         && !e.file.as_os_str().is_empty()

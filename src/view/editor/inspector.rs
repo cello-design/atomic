@@ -1000,7 +1000,7 @@ fn finishes(s: &State, n: &Node) -> El {
             s.editor.page.inspector_popover = 0;
             workspace::switch(s, workspace::Tab::Mood);
             s.editor.curate_open = true;
-            s.editor.curate_source = 5; // GLSL Studies
+            s.editor.curate_source = 4; // GLSL Studies
         })
         .h(26.),
     );
@@ -2125,7 +2125,7 @@ fn gradient(s: &State, n: &Node) -> El {
         );
     }
     let mut p = col().gap(6.).child(line);
-    let Some(g) = cur_grad else { return p };
+    let Some(g) = cur_grad.filter(|g| g.stops.len() >= 2) else { return p };
     let chosen = s.editor.nav.stop.min(g.stops.len() - 1);
     let mut line = row().gap(5.);
     for (i, stop) in g.stops.iter().enumerate() {
@@ -3697,6 +3697,114 @@ fn selection_colors_panel(s: &State, selected: &[Id]) -> Option<El> {
     Some(p)
 }
 
+/// The person's image hook, running on its own thread. One per tab.
+pub(in crate::view) struct ImageTake {
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    started: std::time::Instant,
+    layer: Id,
+    /// The layer's lasting ID: the page can change while the hook runs.
+    uid: Option<String>,
+    prompt: String,
+    provider: crate::scene::GenProvider,
+}
+
+const IMAGE_TAKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn start_image_take(
+    s: &mut State,
+    id: Id,
+    root: std::path::PathBuf,
+    hook: &str,
+    prompt: String,
+    provider: crate::scene::GenProvider,
+    dna: &str,
+) {
+    if s.image_take.is_some() {
+        report(s, Err("An image is already being made. Wait for it to finish.".into()));
+        return;
+    }
+    let out_png = std::env::temp_dir().join(format!("atomic-gen-{}.png", crate::scene::new_node_uid()));
+    let mut proc = crate::encoding::quiet_command(if cfg!(windows) { "cmd" } else { "/bin/sh" });
+    proc.args([if cfg!(windows) { "/C" } else { "-c" }, hook])
+        .stdin(std::process::Stdio::null())
+        .env("ATOMIC_GEN_PROMPT", &prompt)
+        .env("ATOMIC_GEN_PROVIDER", provider.label())
+        .env("ATOMIC_GEN_OUT_PNG", &out_png)
+        .env("ATOMIC_GEN_DNA", dna);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("atomic-image-hook".into()).spawn(move || {
+        let result = match proc.output() {
+            Ok(out) if out.status.success() && out_png.is_file() => {
+                crate::image_asset::import_file(&root, &out_png).map(|(rel, _, _)| rel)
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                Err(if err.is_empty() {
+                    "Image generation hook failed".into()
+                } else {
+                    err.chars().take(180).collect()
+                })
+            }
+            Err(err) => Err(format!("Image gen hook error: {err}")),
+        };
+        let _ = std::fs::remove_file(&out_png);
+        let _ = tx.send(result);
+    });
+    if let Err(err) = spawned {
+        report(s, Err(format!("Image gen hook error: {err}")));
+        return;
+    }
+    let uid = s.editor.scene.nodes[id].uid.clone();
+    s.image_take = Some(ImageTake { rx, started: std::time::Instant::now(), layer: id, uid, prompt, provider });
+    report(s, Ok("Making an image. You can keep working.".into()));
+}
+
+/// Adds a finished image to its layer. Returns true when something changed on screen.
+pub(in crate::view) fn poll_image_take(s: &mut State) -> bool {
+    use std::sync::mpsc::TryRecvError;
+    let Some(take) = &s.image_take else {
+        return false;
+    };
+    let result = match take.rx.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) if take.started.elapsed() < IMAGE_TAKE_LIMIT => return false,
+        Err(TryRecvError::Empty) => Err("The image hook took over 10 minutes, so Atomic stopped waiting for it.".into()),
+        Err(TryRecvError::Disconnected) => Err("Image generation hook failed".into()),
+    };
+    let take = s.image_take.take().unwrap();
+    let file = match result {
+        Ok(file) => file,
+        Err(err) => {
+            report(s, Err(err));
+            return true;
+        }
+    };
+    let e = &mut s.editor;
+    let target = e
+        .scene
+        .nodes
+        .iter()
+        .find(|(id, n)| n.uid == take.uid && (n.uid.is_some() || *id == take.layer))
+        .map(|(id, _)| id);
+    let Some(id) = target.filter(|&id| !e.is_locked(id)) else {
+        report(s, Err(format!("The image is ready, but its layer isn't available. It is saved as {file}.")));
+        return true;
+    };
+    let mut next = e.scene.clone();
+    next.nodes[id].push_gen_version(crate::scene::GenVersion {
+        id: crate::scene::new_node_uid(),
+        file,
+        provider: take.provider,
+        prompt: take.prompt,
+        model: None,
+        created_at_ms: crate::encoding::now_ms(),
+        note: None,
+    });
+    let done = e.commit_scene(next);
+    report(s, done.map(|_| "Generated new image take · Back/Next to compare".into()));
+    true
+}
+
 fn gen_stack_panel(s: &State, id: Id) -> Option<El> {
     use crate::scene::{GenProvider, GenVersion};
     let e = &s.editor;
@@ -3819,13 +3927,10 @@ fn gen_stack_panel(s: &State, id: Id) -> Option<El> {
                             report(s, Err("Save this project before importing image takes".into()));
                             return;
                         };
-                        let Some(src) = rfd::FileDialog::new()
+                        let dialog = rfd::FileDialog::new()
                             .set_title("Import image take into generation stack")
-                            .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
-                            .select_file()
-                        else {
-                            return;
-                        };
+                            .add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
+    crate::headless::ask(s, dialog, |d| d.select_file(), move |s, src| {
                         match crate::image_asset::import_file(&root, &src) {
                             Ok((rel, _, _)) => {
                                 let title = src
@@ -3852,6 +3957,7 @@ fn gen_stack_panel(s: &State, id: Id) -> Option<El> {
                             }
                             Err(err) => report(s, Err(err)),
                         }
+                        });
                     })
                     .grow(1.)
                     .flex_basis(0.),
@@ -3880,10 +3986,6 @@ fn gen_stack_panel(s: &State, id: Id) -> Option<El> {
                             if let Some(cmd_str) = hook
                                 && let Some(root) = crate::pages::project_root_for(&s.editor.file)
                             {
-                                let out_png = std::env::temp_dir().join(format!(
-                                    "atomic-gen-{}.png",
-                                    crate::scene::new_node_uid()
-                                ));
                                 let prompt_text = s
                                     .editor
                                     .scene
@@ -3893,63 +3995,8 @@ fn gen_stack_panel(s: &State, id: Id) -> Option<El> {
                                     .map(|gs| gs.prompt.clone())
                                     .filter(|p| !p.trim().is_empty())
                                     .unwrap_or_else(|| dna.clone());
-                                let mut proc = if cfg!(windows) {
-                                    let mut c = std::process::Command::new("cmd");
-                                    c.args(["/C", &cmd_str]);
-                                    c
-                                } else {
-                                    let mut c = std::process::Command::new("/bin/sh");
-                                    c.args(["-c", &cmd_str]);
-                                    c
-                                };
-                                proc.env("ATOMIC_GEN_PROMPT", &prompt_text)
-                                    .env("ATOMIC_GEN_PROVIDER", cur_provider.label())
-                                    .env("ATOMIC_GEN_OUT_PNG", &out_png)
-                                    .env("ATOMIC_GEN_DNA", &dna);
-                                match proc.output() {
-                                    Ok(out) if out.status.success() && out_png.is_file() => {
-                                        match crate::image_asset::import_file(&root, &out_png) {
-                                            Ok((rel, _, _)) => {
-                                                let _ = std::fs::remove_file(&out_png);
-                                                s.editor.edit(|node| {
-                                                    node.push_gen_version(GenVersion {
-                                                        id: crate::scene::new_node_uid(),
-                                                        file: rel.clone(),
-                                                        provider: cur_provider,
-                                                        prompt: prompt_text.clone(),
-                                                        model: None,
-                                                        created_at_ms: crate::encoding::now_ms(),
-                                                        note: None,
-                                                    });
-                                                });
-                                                report(s, Ok("Generated new image take · Back/Next to compare".into()));
-                                                return;
-                                            }
-                                            Err(err) => {
-                                                let _ = std::fs::remove_file(&out_png);
-                                                report(s, Err(err));
-                                                return;
-                                            }
-                                        }
-                                    }
-                                    Ok(out) => {
-                                        let _ = std::fs::remove_file(&out_png);
-                                        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-                                        report(
-                                            s,
-                                            Err(if err.is_empty() {
-                                                "Image generation hook failed".into()
-                                            } else {
-                                                err.chars().take(180).collect()
-                                            }),
-                                        );
-                                        return;
-                                    }
-                                    Err(err) => {
-                                        report(s, Err(format!("Image gen hook error: {err}")));
-                                        return;
-                                    }
-                                }
+                                start_image_take(s, id, root, &cmd_str, prompt_text, cur_provider, &dna);
+                                return;
                             }
                             let seed = format!(
                                 "Generate a {} image take ({dna}): ",
@@ -6258,5 +6305,46 @@ mod shader_panel_tests {
         frames(rt);
         assert_eq!(rt.state.editor.scene.nodes[id], before);
         assert!(rt.find("sp-scrub-speed").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod image_take_tests {
+    use super::*;
+
+    #[test]
+    fn the_image_hook_runs_in_the_background_and_lands_on_its_own_layer() {
+        let root = std::env::temp_dir().join(format!("atomic-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 8, 7, 255])).save(root.join("made.png")).unwrap();
+        let mut s = State::new(crate::pack::Document::new(&root.join("style.json"), crate::pack::editorial_warm()), false);
+        let id = s.editor.scene.add(crate::scene::Node::new("Square", 0., 0.));
+        let other = s.editor.scene.add(crate::scene::Node::new("Circle", 200., 0.));
+        let provider = crate::scene::GenProvider::OpenAi;
+        // The hook can't finish until the test lets it, so a call that waited for it would never return.
+        let gate = root.join("go");
+        let hook = format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done; cp '{}' \"$ATOMIC_GEN_OUT_PNG\"",
+            gate.display(),
+            root.join("made.png").display()
+        );
+        start_image_take(&mut s, id, root.clone(), &hook, "A poster".into(), provider, "");
+        assert!(!poll_image_take(&mut s));
+        start_image_take(&mut s, other, root.clone(), &hook, "Second".into(), provider, "");
+        assert!(s.status.contains("already being made"), "{}", s.status);
+
+        // Selecting something else meanwhile doesn't move the picture to that layer.
+        s.editor.sel = Some(other);
+        std::fs::write(&gate, "").unwrap();
+        let started = std::time::Instant::now();
+        while !poll_image_take(&mut s) {
+            assert!(started.elapsed().as_secs() < 30, "the hook never finished");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let stack = s.editor.scene.nodes[id].gen_stack.as_ref().expect(&s.status);
+        assert_eq!(stack.versions.len(), 1);
+        assert!(root.join(&stack.versions[0].file).is_file());
+        assert!(s.editor.scene.nodes[other].gen_stack.is_none());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

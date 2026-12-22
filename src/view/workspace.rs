@@ -3,7 +3,6 @@ use super::*;
 use crate::scene::{Node, Scene};
 use std::{
     collections::hash_map::DefaultHasher,
-    fs,
     hash::{Hash, Hasher},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -131,6 +130,16 @@ pub(super) fn hash_pack(p: &StylePack, h: &mut impl Hasher) {
 }
 
 pub(super) fn hash_node(n: &Node, h: &mut impl Hasher) {
+    hash_look(n, h);
+    hash_place(n, h);
+}
+fn hash_place(n: &Node, h: &mut impl Hasher) {
+    n.x.to_bits().hash(h);
+    n.y.to_bits().hash(h);
+    n.scale.to_bits().hash(h);
+}
+/// Everything about a layer but where it sits and its scale.
+pub(super) fn hash_look(n: &Node, h: &mut impl Hasher) {
     n.uid.hash(h);
     n.name.hash(h);
     n.parent.hash(h);
@@ -398,12 +407,19 @@ pub(super) fn hash_node(n: &Node, h: &mut impl Hasher) {
     n.fill.hash(h);
     n.blend.hash(h);
     n.d.hash(h);
-    n.x.to_bits().hash(h);
-    n.y.to_bits().hash(h);
-    n.scale.to_bits().hash(h);
 }
 
 pub(super) fn hash_scene(scene: &Scene, h: &mut impl Hasher) {
+    hash_looks(scene, h);
+    hash_places(scene, h);
+}
+pub(super) fn hash_places(scene: &Scene, h: &mut impl Hasher) {
+    for n in scene.order.iter().filter_map(|&id| scene.nodes.get(id)) {
+        hash_place(n, h);
+    }
+}
+/// The scene without where its layers sit, for views that stay the same while layers move.
+pub(super) fn hash_looks(scene: &Scene, h: &mut impl Hasher) {
     scene.project_id.hash(h);
     scene.root.hash(h);
     scene.media_refs.len().hash(h);
@@ -421,7 +437,6 @@ pub(super) fn hash_scene(scene: &Scene, h: &mut impl Hasher) {
         r.use_basis.hash(h);
         r.license.hash(h);
         r.adapter.hash(h);
-        r.tabor_inbox_id.hash(h);
     }
     scene.components.len().hash(h);
     for c in &scene.components {
@@ -510,7 +525,7 @@ pub(super) fn hash_scene(scene: &Scene, h: &mut impl Hasher) {
     for &id in &scene.order {
         id.hash(h);
         if let Some(n) = scene.nodes.get(id) {
-            hash_node(n, h);
+            hash_look(n, h);
         }
     }
 }
@@ -526,33 +541,25 @@ pub(super) enum Tab {
 }
 #[cfg(test)]
 use project::{checkpoint, key};
+#[derive(Default)]
 pub(super) struct Metadata {
     versions: Vec<PathBuf>,
     prefs: crate::inspiration::SourcingPrefs,
-    outputs: Result<Vec<crate::receipt::Receipt>, String>,
+    outputs: Vec<crate::receipt::Receipt>,
+    warning: Option<String>,
 }
 
 impl Metadata {
     pub(super) fn read(file: &std::path::Path) -> Self {
-        let root = crate::pages::project_root_for(file)
-            .or_else(|| file.parent().map(std::path::Path::to_path_buf));
-        let hist_dir = root
-            .as_ref()
-            .map(|r| r.join(".atomic-history"))
-            .unwrap_or_else(|| file.with_file_name(".atomic-history"));
-        let mut entries = fs::read_dir(hist_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|p| p.extension().is_some_and(|v| v == "json"))
-            .collect::<Vec<_>>();
-        entries.sort_unstable();
-        entries.reverse();
+        let (outputs, warning) = match crate::receipt::load(file) {
+            Ok(outputs) => (outputs, None),
+            Err(err) => (vec![], Some(err)),
+        };
         Self {
-            versions: entries,
+            versions: crate::history::list(file),
             prefs: file.parent().map(crate::inspiration::load_sourcing_prefs).unwrap_or_default(),
-            outputs: crate::receipt::load(file),
+            outputs,
+            warning,
         }
     }
 
@@ -565,14 +572,26 @@ impl Metadata {
         e.branch_style = None;
         e.branch_split_ratio = 0.5;
         e.sourcing_prefs = self.prefs;
+        // Open Curate on a source this project shows.
+        let adapters = crate::inspiration::ALL_ADAPTERS;
+        if !adapters.get(e.curate_source as usize).is_some_and(|(id, _)| e.sourcing_prefs.is_enabled(id)) {
+            e.curate_source = adapters.iter().position(|(id, _)| e.sourcing_prefs.is_enabled(id)).unwrap_or(0) as u8;
+        }
         e.curate_results.clear();
         e.flow_cache = None;
         e.flow_thumbs.clear();
-        e.export_warning = None;
-        e.outputs = self.outputs.unwrap_or_else(|err| {
-            e.export_warning = Some(err);
-            vec![]
-        });
+        e.export_warning = self.warning;
+        e.outputs = self.outputs;
+    }
+
+    /// Adds what was read for a page already on screen. A version saved meanwhile stays.
+    pub(super) fn fill(self, e: &mut editor::Editor) {
+        let newer = std::mem::take(&mut e.versions);
+        e.versions = newer.into_iter().filter(|v| !self.versions.contains(v)).collect();
+        e.versions.extend(self.versions);
+        e.sourcing_prefs = self.prefs;
+        e.export_warning = self.warning;
+        e.outputs = self.outputs;
     }
 }
 
@@ -751,6 +770,7 @@ pub(super) fn shortcut(k: &str) -> Option<Tab> {
     navigation::SPACES.get(idx).map(|&(tab, _, _)| tab)
 }
 pub(super) fn switch(s: &mut State, tab: Tab) {
+    let slate = navigation::has_slate(s);
     if s.status.starts_with("Drag shapes")
         || s.status.starts_with("Ctrl+")
         || s.status.starts_with("Command+")
@@ -760,7 +780,8 @@ pub(super) fn switch(s: &mut State, tab: Tab) {
             Tab::Mood => "Ctrl / ⌘ 3   ·   Select a swatch to edit its token",
             Tab::System => "Ctrl / ⌘ 2   ·   Changes apply to every layer using the token",
             Tab::Flows => "Ctrl / ⌘ 6   ·   Inspect user flows and Design vs Built captures",
-            Tab::Exports => "Ctrl / ⌘ 4   ·   Choose a format or prepare a Slate request",
+            Tab::Exports if slate => "Ctrl / ⌘ 4   ·   Choose a format or prepare a Slate request",
+            Tab::Exports => "Ctrl / ⌘ 4   ·   Choose a format",
             Tab::Versions => "Ctrl / ⌘ 5   ·   Preview saved versions or review agent branches",
         }
         .replace(
@@ -771,6 +792,9 @@ pub(super) fn switch(s: &mut State, tab: Tab) {
                 "Ctrl+"
             },
         );
+    }
+    if tab != Tab::Design {
+        project::refresh::list_history_now(s);
     }
     let e = &mut s.editor;
     let from_design = e.tab == Tab::Design;
@@ -1202,6 +1226,41 @@ fn type_variables_table(p: &StylePack, w: f32) -> El {
     table
 }
 
+/// Pulls styles, components and references from every linked library.
+pub(super) fn pull_libraries(s: &mut State) {
+    if s.editor.scene.libraries.is_empty() {
+        s.status = "No linked libraries yet. Link one in Design system.".into();
+        s.tone = Tone::Quiet;
+        return;
+    }
+    let Some(proj_root) = s.editor.file.parent().map(PathBuf::from) else {
+        return;
+    };
+    let mut next_scene = s.editor.scene.clone();
+    let mut next_pack = s.doc.pack.clone();
+    match crate::branches::sync_linked_libraries(&proj_root, &mut next_scene, &mut next_pack) {
+        Ok(rep) => {
+            if rep.styles_updated > 0 {
+                let _ = s.set(next_pack);
+            }
+            let _ = s.editor.commit_scene(next_scene);
+            s.status = format!(
+                "Pulled {} librar{} · {} styles, {} components, {} refs updated",
+                rep.libraries_checked,
+                if rep.libraries_checked == 1 { "y" } else { "ies" },
+                rep.styles_updated,
+                rep.components_updated,
+                rep.refs_added
+            );
+            s.tone = Tone::Good;
+        }
+        Err(err) => {
+            s.status = err;
+            s.tone = Tone::Bad;
+        }
+    }
+}
+
 fn linked_libraries_card(s: &State) -> El {
     let libs = &s.editor.scene.libraries;
     let mut card = col()
@@ -1267,12 +1326,9 @@ fn linked_libraries_card(s: &State) -> El {
                 s.tone = Tone::Bad;
                 return;
             };
-            let Some(dir) = rfd::FileDialog::new()
-                .set_title("Choose an Atomic library project folder")
-                .select_folder()
-            else {
-                return;
-            };
+            let dialog = rfd::FileDialog::new()
+                .set_title("Choose an Atomic library project folder");
+    crate::headless::ask(s, dialog, |d| d.select_folder(), move |s, dir| {
             let name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -1303,6 +1359,7 @@ fn linked_libraries_card(s: &State) -> El {
                     s.tone = Tone::Bad;
                 }
             }
+            });
         })
         .grow(1.)
         .h(26.)
@@ -1310,34 +1367,7 @@ fn linked_libraries_card(s: &State) -> El {
     );
     if !libs.is_empty() {
         actions = actions.child(
-            button("lib-pull-all", "Pull updates", Kind::Primary, true, |s| {
-                let Some(proj_root) = s.editor.file.parent().map(PathBuf::from) else {
-                    return;
-                };
-                let mut next_scene = s.editor.scene.clone();
-                let mut next_pack = s.doc.pack.clone();
-                match crate::branches::sync_linked_libraries(&proj_root, &mut next_scene, &mut next_pack) {
-                    Ok(rep) => {
-                        if rep.styles_updated > 0 {
-                            let _ = s.set(next_pack);
-                        }
-                        let _ = s.editor.commit_scene(next_scene);
-                        s.status = format!(
-                            "Pulled {} librar{} · {} styles, {} components, {} refs updated",
-                            rep.libraries_checked,
-                            if rep.libraries_checked == 1 { "y" } else { "ies" },
-                            rep.styles_updated,
-                            rep.components_updated,
-                            rep.refs_added
-                        );
-                        s.tone = Tone::Good;
-                    }
-                    Err(err) => {
-                        s.status = err;
-                        s.tone = Tone::Bad;
-                    }
-                }
-            })
+            button("lib-pull-all", "Pull updates", Kind::Primary, true, pull_libraries)
             .h(26.)
             .px(8.),
         );
@@ -1599,7 +1629,7 @@ fn run_slate_export_unchecked(s: &mut State, movie: bool, via_pc: bool) {
     }
 }
 
-fn request_slate_guarded(s: &mut State, movie: bool, via_pc: bool) {
+pub(super) fn request_slate_guarded(s: &mut State, movie: bool, via_pc: bool) {
     let rep = export_preflight_report(s);
     if rep.error_count == 0 {
         run_slate_export_unchecked(s, movie, via_pc);
@@ -1630,9 +1660,10 @@ fn preflight_strip(s: &State, report: &crate::lint::Report) -> El {
             "Preflight clean".to_string()
         } else {
             format!(
-                "{} warning{} · ready for Slate",
+                "{} warning{}{}",
                 report.warning_count,
-                plural(report.warning_count)
+                plural(report.warning_count),
+                if navigation::has_slate(s) { " · ready for Slate" } else { "" }
             )
         };
         if report.silenced_count > 0 {
@@ -1775,6 +1806,7 @@ fn preflight_strip(s: &State, report: &crate::lint::Report) -> El {
     card
 }
 fn delivery(s: &State, width: f32) -> El {
+    let slate = navigation::has_slate(s);
     let e = &s.editor;
     let (ext,_)=editor::export_format(e);
     let vector=matches!(ext,"svg"|"html"|"deck_html"|"journey_html"|"pdf"|"tsx");
@@ -1837,7 +1869,7 @@ fn delivery(s: &State, width: f32) -> El {
                             }),
                     )
                     .children(
-                        (cfg!(windows) && !e.peer.as_ref().is_some_and(|p| p.is_client())).then(
+                        (cfg!(windows) && slate && !e.peer.as_ref().is_some_and(|p| p.is_client())).then(
                             || {
                                 button(
                                     "slate-driver",
@@ -1857,7 +1889,7 @@ fn delivery(s: &State, width: f32) -> El {
                             },
                         ),
                     )
-                    .child(button(
+                    .children(slate.then(|| button(
                         "slate-png",
                         if e.peer.as_ref().is_some_and(|p| p.is_client()) {
                             "Slate via PC"
@@ -1873,8 +1905,8 @@ fn delivery(s: &State, width: f32) -> El {
                             let via_pc = s.editor.peer.as_ref().is_some_and(|p| p.is_client());
                             request_slate_guarded(s, false, via_pc);
                         },
-                    ))
-                    .child(button(
+                    )))
+                    .children(slate.then(|| button(
                         "slate-mov",
                         if e.peer.as_ref().is_some_and(|p| p.is_client()) {
                             "PC Slate MOV"
@@ -1887,7 +1919,7 @@ fn delivery(s: &State, width: f32) -> El {
                             let via_pc = s.editor.peer.as_ref().is_some_and(|p| p.is_client());
                             request_slate_guarded(s, true, via_pc);
                         },
-                    )),
+                    ))),
             )
             .child(preflight_strip(s, &export_preflight_report(s)))
             .children((sequence::pair(e).is_some() || e.sequence.is_some()).then(||sequence::button_or_transport(s,w)))
@@ -2277,11 +2309,7 @@ fn list(s: &State, history: bool, width: f32) -> El {
     for (i, p) in items.iter().enumerate() {
         let file = p.clone();
         let title = if history {
-            let kind = file
-                .file_stem()
-                .and_then(|f| f.to_str())
-                .and_then(|f| f.splitn(3, '-').nth(2))
-                .unwrap_or("saved");
+            let kind = crate::history::kind(&file).unwrap_or("saved");
             format!(
                 "Version {}   ·   {}",
                 items.len() - i,
@@ -2322,7 +2350,7 @@ fn list(s: &State, history: bool, width: f32) -> El {
         let path = (!history)
             .then(|| s.editor.outputs[i].revision.as_ref())
             .flatten()
-            .map(|v| s.editor.file.with_file_name(".atomic-history").join(v));
+            .and_then(|v| s.editor.versions.iter().find(|p| p.file_name() == Some(v.as_ref())).cloned());
         let selected=if history{s.editor.preview.as_ref().is_some_and(|(f,_)|f==p)}else{
             s.editor.page.receipt.as_ref()==Some(&(file.clone(),s.editor.outputs[i].revision.clone()))
         };
@@ -2340,7 +2368,7 @@ fn list(s: &State, history: bool, width: f32) -> El {
             }).child(label(title,14.,550.,INK).max_w((width*0.24).min(340.)).truncate())
               .child(mono(detail,12.,DIM).grow(1.).min_w(0.).truncate());
         if !history && selected {
-            if let Some(path)=path.filter(|x|s.editor.versions.contains(x)){
+            if let Some(path)=path{
                 line=line.child(chrome::icon(format!("source-{i}"),"Preview source version",chrome::HISTORY,false,move|s,_|{
                     if let Err(err)=project::preview(s,path.clone()){s.status=err;s.tone=Tone::Bad;}
                 }));
@@ -2498,6 +2526,7 @@ fn list(s: &State, history: bool, width: f32) -> El {
 }
 pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     s.shell.os_reduce_motion.set(cx.system_reduced_motion());
+    cx.help_look(chrome::tip_look(s.shell.prefs.hide_hints));
     let (w,h)=cx.window_size();
     let insets = cx.chrome_insets();
     let leading = cx.titlebar_inset().max(insets.leading);
@@ -2531,7 +2560,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             Tab::Mood=>{
                 let e=&s.editor;
-                let typing_curate = e.curate_open && e.curate_source != 0;
+                let typing_curate = e.curate_open;
                 let typing_board = e.board.editing.is_some();
                 if !typing_curate && !typing_board {
                     let mood_ver = hash_with(|h| {
@@ -2644,6 +2673,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
                         w.to_bits().hash(h);
                         e.page.format.hash(h);
                         e.slate_driver.hash(h);
+                        navigation::has_slate(s).hash(h);
                         e.page.delivery_options.hash(h);
                         e.page.ffmpeg.missing.hash(h);
                         e.page.receipt.hash(h);
@@ -2696,6 +2726,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
 mod tests {
     use super::*;
     use crate::scene::Id;
+    use std::fs;
     #[test]
     fn submitted_source_survives_intervening_edits() {
         let dir = std::env::temp_dir().join(format!("atomic-source-{}", key()));
@@ -2750,9 +2781,70 @@ mod tests {
         assert_eq!(first, fs::read(&page).unwrap());
         if let Ok(out) = std::env::var("ATOMIC_REFERENCE_PROOF") {
             fs::create_dir_all(&out).unwrap();
-            for name in ["design-system.html", "stylescape.svg", "tabor-study.json"] {
+            for name in ["design-system.html", "stylescape.svg"] {
                 fs::copy(page.with_file_name(name), PathBuf::from(&out).join(name)).unwrap();
             }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn projects_from_0_1_1_with_tabor_fields_open_and_save_without_losing_data() {
+        let dir = std::env::temp_dir().join(format!("atomic-legacy-{}", key()));
+        let file = dir.join("atomic.json");
+        let fresh = || State::new(Document::new(&dir.join("style.json"), editorial_warm()), false);
+        let mut s = fresh();
+        editor::open(&mut s, file.clone()).unwrap();
+        editor::save(&mut s);
+        let image = dir.join("capture.png");
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([240, 120, 40, 255])).save(&image).unwrap();
+        let mut photo = crate::references::pin(&dir, &image).unwrap();
+        photo.title = "Phone capture".into();
+        photo.note = "Keep me".into();
+        photo.adapter = "tabor-feeder".into();
+        let bytes = fs::read(&image).unwrap();
+        crate::inspiration::save_to_taste_bank(&dir, &photo, &bytes).unwrap();
+
+        // Put the fields and files 0.1.1 wrote back in place.
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let mut entry = serde_json::to_value(&photo).unwrap();
+        entry["taborInboxId"] = "cap-123".into();
+        old["media_refs"] = serde_json::json!([entry]);
+        fs::write(&file, serde_json::to_vec_pretty(&old).unwrap()).unwrap();
+        let bank = dir.join(".atomic-taste-bank");
+        let sidecar = bank.join("references").join(format!("{}.source-map.json", photo.file.split('.').next().unwrap()));
+        let mut map: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        map["taborInboxId"] = "cap-123".into();
+        fs::write(&sidecar, map.to_string()).unwrap();
+        fs::write(
+            bank.join("sourcing-prefs.json"),
+            r#"{"schemaVersion":1,"enabledAdapters":["tabor-feeder","wikimedia"],"boardPresets":["Mine"],"defaultUseBasis":"own-footage"}"#,
+        )
+        .unwrap();
+        let leftovers = ["tabor-study.json", "tabor-design-system.json", "tabor-design-system.receipt.json"]
+            .map(|name| dir.join(".atomic-generated").join(name));
+        for f in &leftovers {
+            fs::write(f, "old").unwrap();
+        }
+
+        let mut s = fresh();
+        editor::open(&mut s, file.clone()).unwrap();
+        assert_eq!(s.editor.scene.media_refs, vec![photo.clone()]);
+        assert!(!s.editor.changed, "an old field alone is not an edit");
+        assert_eq!(s.editor.sourcing_prefs.enabled_adapters, vec!["wikimedia"]);
+        assert_eq!(s.editor.sourcing_prefs.board_presets, vec!["Mine"]);
+        assert_eq!(s.editor.sourcing_prefs.default_use_basis, "own-footage");
+        assert_eq!(crate::inspiration::ALL_ADAPTERS[s.editor.curate_source as usize].0, "wikimedia");
+        let hits = crate::inspiration::search_taste_bank(&dir, "phone capture", 8);
+        assert_eq!(hits.len(), 1);
+
+        s.preset(1);
+        editor::save(&mut s);
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(!saved.contains("taborInboxId"));
+        let again: Scene = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again.media_refs, vec![photo]);
+        for f in &leftovers {
+            assert_eq!(fs::read_to_string(f).unwrap(), "old", "Atomic must leave {} alone", f.display());
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2851,6 +2943,12 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("preflight-gate-card").is_some());
         assert!(rt.find("preflight-ship-anyway").is_some());
+
+        // Slate buttons need Slate on this computer. Normal exports are always there.
+        assert!(rt.find("slate-png").is_none() && rt.find("slate-mov").is_none());
+        rt.update(|s, _| s.shell.setup.slate = true);
+        rt.frame(0.);
+        assert!(rt.find("slate-png").is_some() && rt.find("slate-mov").is_some());
 
         rt.update(|s, _| {
             s.editor.tab = Tab::Design;

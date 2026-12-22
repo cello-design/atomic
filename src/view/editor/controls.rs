@@ -1329,13 +1329,10 @@ pub(super) fn place_image_bytes(e: &mut Editor, raw: &[u8], label_hint: &str) ->
     Ok(format!("Placed image ({iw}×{ih})"))
 }
 pub(super) fn apply_image_to_selection(s: &mut State) {
-    let Some(src) = rfd::FileDialog::new()
+    let dialog = rfd::FileDialog::new()
         .set_title("Choose image fill")
-        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-        .select_file()
-    else {
-        return;
-    };
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
+    crate::headless::ask(s, dialog, |d| d.select_file(), move |s, src| {
     let dir = match crate::pages::project_root_for(&s.editor.file)
         .filter(|p| !p.as_os_str().is_empty())
     {
@@ -1356,23 +1353,22 @@ pub(super) fn apply_image_to_selection(s: &mut State) {
         }
         Err(err) => report(s, Err(err)),
     }
+    });
 }
 pub(super) fn place_image_dialog(s: &mut State) {
-    let Some(src) = rfd::FileDialog::new()
+    let dialog = rfd::FileDialog::new()
         .set_title("Place image into Atomic")
-        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
-        .select_file()
-    else {
-        return;
-    };
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"]);
+    crate::headless::ask(s, dialog, |d| d.select_file(), move |s, src| {
     let label_hint = src
         .file_stem()
         .map(|st| st.to_string_lossy().to_string())
         .unwrap_or_else(|| "Image".into());
-    let res = fs::read(&src)
+    let res = crate::encoding::read_limited(&src, 32 * 1024 * 1024)
         .map_err(|e| format!("Cannot read image: {e}"))
         .and_then(|bytes| place_image_bytes(&mut s.editor, &bytes, &label_hint));
     report(s, res);
+    });
 }
 pub(in crate::view) fn paste(s: &State, tx: &mut Tx) {
     let tab=s.tab_id;
@@ -1476,6 +1472,13 @@ fn modifiers(e: &mut Editor, deep: bool) {
 /// retain typing, clipboard, undo, IME, arrows and Tab. Key::Command is Rune's native
 /// form, Key::Text with mods.cmd is also used by scripted events.
 pub(crate) fn capture(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
+    if crate::headless::dialog_open() {
+        if k.key == Key::Escape {
+            crate::headless::forget_dialog();
+            tx.instant();
+        }
+        return true;
+    }
     if s.shell.update_dialog {
         if k.key == Key::Escape {
             s.shell.update_dialog = false;
@@ -2369,6 +2372,9 @@ pub(super) fn foot(s: &State) -> El {
     )
 }
 
+/// How long the pointer rests on a layer row before the canvas shows that layer.
+pub(super) const LIST_REST: std::time::Duration = std::time::Duration::from_millis(80);
+
 pub(super) fn list_hover(e: &mut Editor, item: &Target, over: bool, tx: &mut Tx) {
     if over {
         e.nav.listed = Some(item.clone());
@@ -2378,7 +2384,15 @@ pub(super) fn list_hover(e: &mut Editor, item: &Target, over: bool, tx: &mut Tx)
     tx.instant();
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn layer_tree(s: &State, mut list: El) -> El {
+    #[cfg(test)]
+    LISTS_BUILT.with(|n| n.set(n.get() + 1));
     let e = &s.editor;
     let mut children: HashMap<Option<Target>, Vec<Target>> = HashMap::new();
     let mut seen = HashSet::new();
@@ -2406,7 +2420,8 @@ pub(super) fn layer_tree(s: &State, mut list: El) -> El {
         .map(|item| (item, 0))
         .collect::<Vec<_>>();
     let current = e.current();
-    let hovered = e.nav.hover_target();
+    // Only what the canvas points at. Rune lights the row under the pointer without a rebuild.
+    let hovered = e.nav.hover.as_ref();
     let hover_path = hovered.map(|t| t.path(&e.scene)).unwrap_or_default();
     let selected = e.selection().into_iter().collect::<HashSet<_>>();
     // Precompute primary/master instance per component in O(N) instead of O(N^2) per row.
@@ -2464,12 +2479,26 @@ pub(super) fn layer_tree(s: &State, mut list: El) -> El {
         } else {
             DIM
         };
+        // Each row is kept until something it shows changes, so an edit builds one row, not all.
+        let version = workspace::hash_with(|h| {
+            use std::hash::Hash;
+            (s.tab_id, &item, &name, depth, collapsed, expandable, fill, ink, chosen).hash(h);
+            (container, s.shell.prefs.compact_layers).hash(h);
+            pigment.map(|p| [p.r, p.g, p.b, p.a].map(f32::to_bits)).hash(h);
+            if let Layer(id) = &item {
+                let n = &e.scene.nodes[*id];
+                workspace::hash_look(n, h);
+                n.instance.as_ref().is_some_and(|i| master_of.get(i.component_id.as_str()) == Some(id)).hash(h);
+            }
+        });
+        let build_row = || {
+        #[cfg(test)]
+        ROWS_BUILT.with(|n| n.set(n.get() + 1));
         let target = item.clone();
         let pick = item.clone();
         let inside = item.clone();
         let context = item.clone();
         let mut line = row()
-            .key(key)
             .ml(depth.min(5) as f32 * 8.)
             .h(if s.shell.prefs.compact_layers{26.}else{32.})
             .px(5.)
@@ -2478,8 +2507,11 @@ pub(super) fn layer_tree(s: &State, mut list: El) -> El {
             .radius(5.)
             .fill(c(fill))
             .hover(c(if chosen { 0x314967 } else { 0x203345 }))
+            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
             .role("button")
             .label(&name)
+            // The outline on the canvas waits until the pointer rests, so a sweep costs nothing.
+            .hover_delays(LIST_REST, LIST_REST)
             .on_hover_change(move |s: &mut State, over, tx| {
                 list_hover(&mut s.editor, &target, over, tx)
             })
@@ -2603,12 +2635,14 @@ pub(super) fn layer_tree(s: &State, mut list: El) -> El {
                 );
             }
         }
-        let mut row_el = line.child(
-            label(name.clone(), 13., if container { 600. } else { 475. }, label_ink)
-                .grow(1.)
-                .min_w(0.)
-                .truncate(),
-        );
+        let mut title = label(name.clone(), 13., if container { 600. } else { 475. }, label_ink)
+            .grow(1.)
+            .min_w(0.)
+            .truncate();
+        if label_ink == ink {
+            title = title.group_color(c(BLUE));
+        }
+        let mut row_el = line.child(title);
         if row_meta.is_some_and(|(_, _, _, _, is_slot, _)| is_slot) {
             row_el = row_el.child(
                 label("Slot", 10., 600., 0xd5c4ff)
@@ -2713,7 +2747,9 @@ pub(super) fn layer_tree(s: &State, mut list: El) -> El {
             }
             row_el = row_el.hover_group().child(lck).child(vis);
         }
-        list = list.child(row_el);
+        row_el
+        };
+        list = list.child(rune::memo(key, version, build_row));
     }
     list
 }
@@ -2920,7 +2956,7 @@ pub(super) fn reset_slot_action(s: &mut State, id: Id) {
     report(s, res);
 }
 
-pub(super) fn insert_vessel_action(s: &mut State, vessel_id: &'static str, title: &'static str) {
+pub(in crate::view) fn insert_vessel_action(s: &mut State, vessel_id: &'static str, title: &'static str) {
     let pack = s.pack().clone();
     let origin = if s.editor.scene.order.is_empty() {
         (0.0, 0.0)

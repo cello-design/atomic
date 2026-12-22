@@ -34,18 +34,24 @@ impl ReviewCoverage {
     /// Updates review coverage after an explicit MCP boundary runs the offline trusted voice CLI.
     ///
     /// - Full-scene verification (`passed` or `warnings_only` on the entire scene) adds
-    ///   `kit_voice_policy` to `local_checks` and removes `external_voice_policy` from `unverified`.
+    ///   `kit_voice_policy` to `local_checks` and leaves `external_voice_policy` out of `unverified`.
     /// - Delta/selection verification records `kit_voice_policy_changed_copy` while keeping
     ///   `external_voice_policy` in `unverified` for untouched copy.
+    /// - Without a configured CLI (`ATOMIC_VOICE_CLI`) the voice policy is not mentioned at all.
     /// - Unavailable, malformed, timed-out, failed, or no-copy runs NEVER clear `external_voice_policy`.
     /// - Brief fit, reference comparison, rendered screenshot inspection, and independent design
     ///   audit always remain in `unverified`.
-    pub(crate) fn apply_voice_outcome(&mut self, full_scene_verified: bool, delta_verified: bool) {
+    pub(crate) fn apply_voice_outcome(&mut self, configured: bool, full_scene_verified: bool, delta_verified: bool) {
+        if !configured {
+            return;
+        }
+        if !full_scene_verified && !self.unverified.contains(&"external_voice_policy") {
+            self.unverified.insert(0, "external_voice_policy");
+        }
         if full_scene_verified {
             if !self.local_checks.contains(&"kit_voice_policy") {
                 self.local_checks.push("kit_voice_policy");
             }
-            self.unverified.retain(|&u| u != "external_voice_policy");
         } else if delta_verified
             && !self.local_checks.contains(&"kit_voice_policy_changed_copy")
         {
@@ -108,7 +114,6 @@ pub(super) fn build_review_coverage(
         .is_some_and(|v| !v.trim().is_empty());
 
     let mut unverified = vec![
-        "external_voice_policy",
         "project_brief_and_brand_fit",
         "visual_reference_comparison",
         "rendered_visual_inspection",

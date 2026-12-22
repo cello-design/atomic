@@ -13,6 +13,8 @@ pub(super) struct Home {
     pub(super) recent_filter: u8, // 0 = All, 1 = Mine, 2 = By Agents, 3 = Snoozed & Settled
     pub(super) search: rune::TextEdit,
     pub(super) missing: Option<PathBuf>,
+    /// The file that kept the last project from opening at launch, and why.
+    pub(super) failed: Option<(PathBuf, String)>,
     pub(super) prefs_stamp: (u64, u128),
     pub(super) queued: Vec<crate::recent::QueuedTask>,
     pub(super) calm_backdrop: bool,
@@ -25,11 +27,19 @@ pub(super) struct Home {
     pub(super) vault_rx: Option<
         std::sync::mpsc::Receiver<Result<Vec<crate::vault::VaultProjectSummary>, String>>,
     >,
+    vault_open: Option<VaultOpen>,
     pub(super) dismissed_agent_reviews: Vec<String>,
     /// The quiet "Benchmarks & scratch" drawer at the foot of Home; collapsed by default.
     pub(super) bench_open: bool,
     /// Starter templates toggle when recent projects exist; collapsed by default.
     pub(super) templates_open: bool,
+}
+
+/// A project on its way from the Vault: its file, revision and what the sync had to say.
+struct VaultOpen {
+    name: String,
+    review: bool,
+    done: std::sync::mpsc::Receiver<Result<(PathBuf, u64, Option<String>), String>>,
 }
 
 #[derive(Clone)]
@@ -74,7 +84,7 @@ fn load_cached_thumb(project_id: &str) -> Option<rune::Pixels> {
         return None;
     }
     let bytes = std::fs::read(&path).ok()?;
-    let rgba = image::load_from_memory(&bytes).ok()?.into_rgba8();
+    let rgba = crate::image_asset::decode_preview(&bytes).ok()?.into_rgba8();
     Some(rune::Pixels::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()))
 }
 
@@ -118,6 +128,72 @@ pub(super) fn trigger_vault_sync(s: &mut State) {
         .spawn(move || {
             let _ = tx.send(crate::vault::fetch_index(&cfg));
         });
+}
+
+/// Downloads a project that is only in the Vault, away from the window, which stays usable.
+fn open_from_vault(s: &mut State, cfg: Option<crate::vault::VaultConfig>, vp: crate::vault::VaultProjectSummary, review: bool) {
+    let Some(cfg) = cfg else {
+        editor::report(s, Err("Vault configuration not found".into()));
+        return;
+    };
+    if let Some(open) = &s.shell.home.vault_open {
+        s.status = format!("Still downloading '{}'. Try again when it's done.", open.name);
+        s.tone = Tone::Quiet;
+        return;
+    }
+    let name = vp.name.clone();
+    let (tx, done) = std::sync::mpsc::channel();
+    let started = std::thread::Builder::new().name("atomic-vault-open".into()).spawn(move || {
+        let dir = crate::vault::local_target_dir_for(&cfg, &vp);
+        let _ = tx.send(crate::vault::pull_project(&cfg, &vp.project_id, &dir));
+    });
+    if let Err(err) = started {
+        editor::report(s, Err(format!("Could not start the download: {err}")));
+        return;
+    }
+    s.status = format!("Downloading '{name}' from the Vault. It opens when it's done.");
+    s.tone = Tone::Quiet;
+    s.shell.home.vault_open = Some(VaultOpen { name, review, done });
+}
+
+/// Opens the project once its download is done, unless the person has left Home by then.
+pub(super) fn poll_vault_open(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(open) = &s.shell.home.vault_open else { return false };
+    let result = match open.done.try_recv() {
+        Ok(result) => result,
+        Err(std::sync::mpsc::TryRecvError::Empty) => {
+            tx.wake_after(std::time::Duration::from_millis(100));
+            return false;
+        }
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("The download stopped. Try again.".into()),
+    };
+    let Some(VaultOpen { name, review, .. }) = s.shell.home.vault_open.take() else { return false };
+    let (file, rev, note) = match result {
+        Ok(done) => done,
+        Err(err) => {
+            editor::report(s, Err(format!("'{name}' was not opened. {err}")));
+            return true;
+        }
+    };
+    if !s.shell.home.open {
+        s.status = note.unwrap_or_else(|| format!("'{name}' is downloaded. Open it from Home."));
+        s.tone = Tone::Good;
+        return true;
+    }
+    match navigation::open_path(s, file, false) {
+        Ok(()) => {
+            if review {
+                project::acknowledge_activity(s);
+            }
+            s.shell.home.open = false;
+            s.tone = if note.is_some() { Tone::Bad } else { Tone::Good };
+            s.status = note.unwrap_or_else(|| format!("Synced '{name}' rev {rev} from Vault"));
+            tx.blur();
+            tx.instant();
+        }
+        Err(err) => editor::report(s, Err(err)),
+    }
+    true
 }
 
 // A decorative clock must not keep the whole window rendering at rest.
@@ -183,7 +259,6 @@ fn show_home(s: &mut State) {
 
 pub(super) fn enter(s: &mut State, reload_recent: bool) {
     s.shell.popup = None;
-    s.shell.tip = None;
     s.shell.settings = false;
     show_home(s);
     if s.shell.persist {
@@ -786,26 +861,7 @@ fn activate_entry(s: &mut State, idx: usize, tx: &mut Tx) {
         Entry::AgentRecent(agent) => open_agent_entry(s, agent, tx),
         Entry::VaultProject(vp) => {
             s.shell.home.missing = None;
-            let Some(cfg) = crate::vault::load_config() else {
-                editor::report(s, Err("Vault configuration not found".into()));
-                return;
-            };
-            let target_dir = crate::vault::local_target_dir_for(&cfg, &vp);
-            match crate::vault::pull_project(&cfg, &vp.project_id, &target_dir) {
-                Ok((file, rev)) => {
-                    match navigation::open_path(s, file, false) {
-                        Ok(()) => {
-                            s.shell.home.open = false;
-                            s.status = format!("Synced '{}' rev {rev} from Vault", vp.name);
-                            s.tone = Tone::Good;
-                            tx.blur();
-                            tx.instant();
-                        }
-                        Err(err) => editor::report(s, Err(err)),
-                    }
-                }
-                Err(err) => editor::report(s, Err(err)),
-            }
+            open_from_vault(s, crate::vault::load_config(), vp, false);
         }
     }
 }
@@ -1679,6 +1735,41 @@ pub(super) fn view(s: &State, w: f32, h: f32, leading: f32, trailing: f32, top_i
                 .child(label("Private thread · On this device", 12., 470., DIM)),
         );
 
+    if let Some((file, err)) = s.shell.home.failed.clone() {
+        left = left.child(
+            col()
+                .key("home-failed-banner")
+                .mt(4.)
+                .padding(10.)
+                .gap(8.)
+                .radius(8.)
+                .fill(c(0x281c1d))
+                .border(1., c(0x5b3134))
+                .child(label("Your last project could not be opened.", 12.5, 600., FAIL))
+                .child(label(format!("{} was not changed. {err}", file.display()), 12., 470., DIM).wrap())
+                .child(
+                    row()
+                        .gap(6.)
+                        .child(
+                            button("home-failed-show", "Show file", Kind::Primary, true, move |s| {
+                                if let Err(err) = crate::headless::reveal_path(&file) {
+                                    editor::report(s, Err(err.to_string()));
+                                }
+                            })
+                            .h(28.)
+                            .px(10.),
+                        )
+                        .child(
+                            button("home-failed-hide", "Hide", Kind::Plain, true, |s| {
+                                s.shell.home.failed = None;
+                            })
+                            .h(28.)
+                            .px(10.),
+                        ),
+                ),
+        );
+    }
+
     if let Some(missing) = s.shell.home.missing.clone() {
         let forget_path = missing.clone();
         left = left.child(
@@ -1697,10 +1788,9 @@ pub(super) fn view(s: &State, w: f32, h: f32, leading: f32, trailing: f32, top_i
                         .child(
                             button("home-locate", "Locate", Kind::Primary, true, move |s| {
                                 let m = missing.clone();
-                                if let Some(dir) = rfd::FileDialog::new()
-                                    .set_title("Locate moved Atomic project folder")
-                                    .select_folder()
-                                {
+                                let dialog = rfd::FileDialog::new()
+                                    .set_title("Locate moved Atomic project folder");
+    crate::headless::ask(s, dialog, |d| d.select_folder(), move |s, dir| {
                                     let next = dir.join("atomic.json");
                                     match navigation::open_path(s, next, false) {
                                         Ok(()) => {
@@ -1711,7 +1801,7 @@ pub(super) fn view(s: &State, w: f32, h: f32, leading: f32, trailing: f32, top_i
                                         }
                                         Err(err) => editor::report(s, Err(err)),
                                     }
-                                }
+                                });
                             })
                             .h(28.)
                             .px(10.),
@@ -1886,25 +1976,7 @@ pub(super) fn view(s: &State, w: f32, h: f32, leading: f32, trailing: f32, top_i
                             Err(err) => editor::report(s, Err(err)),
                         },
                         ReviewSource::Vault(vp) => {
-                            let Some(cfg) = crate::vault::load_config() else {
-                                editor::report(s, Err("Vault configuration not found".into()));
-                                return;
-                            };
-                            let target_dir = crate::vault::local_target_dir_for(&cfg, &vp);
-                            match crate::vault::pull_project(&cfg, &vp.project_id, &target_dir) {
-                                Ok((file, rev)) => match navigation::open_path(s, file, false) {
-                                    Ok(()) => {
-                                        project::acknowledge_activity(s);
-                                        s.shell.home.open = false;
-                                        s.status = format!("Synced '{}' rev {rev} for review", vp.name);
-                                        s.tone = Tone::Good;
-                                        tx.blur();
-                                        tx.instant();
-                                    }
-                                    Err(err) => editor::report(s, Err(err)),
-                                },
-                                Err(err) => editor::report(s, Err(err)),
-                            }
+                            open_from_vault(s, crate::vault::load_config(), vp, true);
                         }
                     })
                     .child(thumb_el)
@@ -2773,6 +2845,50 @@ mod tests {
     use rune::{Env, Mods};
 
     #[test]
+    fn opening_from_the_vault_does_not_hold_up_the_window() {
+        use crate::vault::{VaultConfig, tests};
+        let token = "test-vault-secret-token-0123456789abcdef";
+        let base = std::env::temp_dir().join(format!("atomic-home-vault-{}", uuid::Uuid::new_v4()));
+        let made = base.join("made");
+        std::fs::create_dir_all(&made).unwrap();
+        let scene = crate::scene::Scene::default();
+        std::fs::write(made.join("atomic.json"), serde_json::to_vec(&scene).unwrap()).unwrap();
+        std::fs::write(made.join("style.json"), serde_json::to_vec(&editorial_warm()).unwrap()).unwrap();
+        let (url, _server) = tests::spawn_mock_vault(token);
+        let cfg = |url: String| VaultConfig {
+            url,
+            token: token.into(),
+            device_name: "Test".into(),
+            library_dir: base.join("library"),
+            auto_sync: true,
+        };
+        crate::vault::push_project(&cfg(url.clone()), &made, None).unwrap();
+        let vp = crate::vault::fetch_index(&cfg(url.clone())).unwrap().remove(0);
+
+        // The Vault answers only when told to. Waiting for it here would end in a time-out error.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let slow = tests::spawn_proxy(&url, move |_| {
+            let _ = gate.recv();
+        });
+        let mut s = State::new(Document::new(&base.join("style.json"), editorial_warm()), true);
+        s.shell.home.open = true;
+        let mut tx = Tx::default();
+        open_from_vault(&mut s, Some(cfg(slow.clone())), vp.clone(), false);
+        assert!(s.status.contains("Downloading"));
+        assert!(!poll_vault_open(&mut s, &mut tx) && s.shell.home.open);
+        open_from_vault(&mut s, Some(cfg(slow)), vp, false);
+        assert!(s.status.contains("Still downloading"));
+        drop(go);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !poll_vault_open(&mut s, &mut tx) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!s.shell.home.open, "{}", s.status);
+        assert_eq!(s.editor.file, base.join("library/made/atomic.json"));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn decorative_motion_respects_focus_visibility_and_deadline() {
         let mut s = latency::identity();
         let dir = s.editor.file.parent().unwrap().to_path_buf();
@@ -2803,6 +2919,37 @@ mod tests {
     fn key(rt: &mut rune::Runtime<State>, k: Key, mods: Mods) {
         rt.key(KeyEvent { key: k, mods });
         rt.frame(0.016);
+    }
+
+    #[test]
+    fn a_damaged_last_project_opens_home_and_names_the_file() {
+        let dir = std::env::temp_dir().join(format!("atomic-damaged-launch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (style, art) = (dir.join("style.json"), dir.join("atomic.json"));
+        let good = Document::new(&style, editorial_warm()).file_text();
+        for (style_text, art_text, bad) in
+            [("<<<<<<< HEAD", "{}", &style), ("{\"extends\":\"gone.json\"}", "{}", &style), (good.as_str(), "{\"nodes\":", &art)]
+        {
+            std::fs::write(&style, style_text).unwrap();
+            std::fs::write(&art, art_text).unwrap();
+            let mut s = navigation::resume(&style);
+            crate::view::open_home_on_launch(&mut s);
+            assert!(s.shell.home.open && s.shell.no_tabs && s.editor.file.as_os_str().is_empty());
+            assert_eq!(&s.shell.home.failed.as_ref().unwrap().0, bad);
+            let mut app = crate::native_app(s).into_saved_state_runtime((1100., 720.), Env::new(true, 1.));
+            let rt = app.runtime_mut();
+            rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+            rt.frame(0.);
+            rt.frame(0.02);
+            assert!(rt.find("home-failed-banner").is_some());
+            assert_eq!(std::fs::read_to_string(&style).unwrap(), style_text);
+            assert_eq!(std::fs::read_to_string(&art).unwrap(), art_text);
+        }
+        // A readable project still resumes.
+        std::fs::remove_file(&art).unwrap();
+        let s = navigation::resume(&style);
+        assert!(s.shell.home.failed.is_none() && !s.shell.no_tabs);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

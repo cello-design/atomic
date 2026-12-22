@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 pub const MOTION_MANIFEST_SCHEMA_VERSION: &str = "motion-manifest.v1";
 /// Same limit image import uses.
 const MAX_COPIED_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STORYBOARD_BYTES: u64 = 32 * 1024 * 1024;
 pub const STORYBOARD_SCHEMA_VERSION: &str = "storyboard.v1";
 
 pub const VALID_LANES: [&str; 4] = [
@@ -177,9 +178,9 @@ impl StoryboardV1 {
 
 /// Loads and validates a `storyboard.v1.json` file from disk.
 pub fn load_storyboard(path: &Path) -> Result<StoryboardV1, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("Failed to read storyboard {}: {e}", path.display()))?;
-    let sb: StoryboardV1 = serde_json::from_str(&raw)
+    let raw = crate::encoding::read_file_bounded(path, MAX_STORYBOARD_BYTES)
+        .map_err(|e| format!("Failed to read storyboard: {e}"))?;
+    let sb: StoryboardV1 = serde_json::from_slice(&raw)
         .map_err(|e| format!("Failed to parse storyboard {}: {e}", path.display()))?;
     sb.validate()?;
     Ok(sb)

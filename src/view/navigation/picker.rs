@@ -230,6 +230,16 @@ pub(in crate::view) const FORMATS: [(&str, &str); 14] = [
     ("json", "DTCG JSON"),
 ];
 
+fn slate(s: &State) -> Vec<Item> {
+    if !has_slate(s) {
+        return vec![];
+    }
+    vec![
+        item("slate-png", "Prepare Slate PNG", EXPORT, "", Slate(false)),
+        item("slate-mov", "Prepare Slate MOV", EXPORT, "", Slate(true)),
+    ]
+}
+
 fn workspaces() -> Vec<Item> {
     SPACES
         .iter()
@@ -560,10 +570,7 @@ fn meta_catalog(s: &State, menu: Menu, suggestions: bool) -> Vec<Item> {
                 ),
                 item("save", "Save version", SAVE, "Mod S", Save),
             ],
-            Tab::Exports => vec![
-                item("slate-png", "Prepare Slate PNG", EXPORT, "", Slate(false)),
-                item("slate-mov", "Prepare Slate MOV", EXPORT, "", Slate(true)),
-            ],
+            Tab::Exports => slate(s),
         };
         let new_thread = item(
             "new-thread",
@@ -610,6 +617,21 @@ fn meta_catalog(s: &State, menu: Menu, suggestions: bool) -> Vec<Item> {
             ),
             item("modes", "Switch token mode", SWATCHES, "", Mode),
             item(
+                "live",
+                if e.session.is_some() {
+                    "Leave local session"
+                } else {
+                    "Join local session"
+                },
+                DEVICES,
+                "",
+                Local,
+            ),
+            item("close-project", "Close project", CLOSE, "Mod W", Close),
+        ]);
+        actions.extend(slate(s));
+        if has_pairing(s) {
+            actions.push(item(
                 "pair",
                 if e.peer.is_some() {
                     "Disconnect paired device"
@@ -621,22 +643,8 @@ fn meta_catalog(s: &State, menu: Menu, suggestions: bool) -> Vec<Item> {
                 DEVICES,
                 "",
                 Pair,
-            ),
-            item(
-                "live",
-                if e.session.is_some() {
-                    "Leave local session"
-                } else {
-                    "Join local session"
-                },
-                DEVICES,
-                "",
-                Local,
-            ),
-            item("slate-png", "Prepare Slate PNG", EXPORT, "", Slate(false)),
-            item("slate-mov", "Prepare Slate MOV", EXPORT, "", Slate(true)),
-            item("close-project", "Close project", CLOSE, "Mod W", Close),
-        ]);
+            ));
+        }
         if !cfg!(windows) && e.peer.is_some() {
             actions.push(item("offload", "Render on PC", DEVICES, "", Render));
         }
@@ -884,6 +892,8 @@ fn meta_stamp(s: &State, menu: Menu) -> u64 {
     sequence::pair(e).is_some().hash(&mut h);
     e.mono.hash(&mut h);
     e.peer.is_some().hash(&mut h);
+    has_slate(s).hash(&mut h);
+    has_pairing(s).hash(&mut h);
     e.session.is_some().hash(&mut h);
     e.pending.is_some().hash(&mut h);
     e.page.recent.len().hash(&mut h);
@@ -1358,7 +1368,6 @@ pub(in crate::view) fn show(s: &mut State, menu: Menu, tx: &mut Tx) {
         return;
     }
     s.editor.park();
-    s.shell.tip = None;
     bank::minimize(s);
     let mut popup = Popup::new(menu);
     popup.line.owner=s.tab_id;
@@ -2348,7 +2357,11 @@ mod warm_index_tests {
         assert!(!selected_rows.iter().any(|i| i.name == "Draw frame"));
         state.editor.tab = Tab::Exports;
         let export_rows = choices(&state, &blank);
-        assert!(export_rows.iter().any(|i| i.name == "Prepare Slate PNG"));
+        let private = ["Prepare Slate PNG", "Prepare Slate MOV", "Share with Mac", "Join PC"];
+        assert!(!export_rows.iter().any(|i| private.contains(&i.name.as_str())));
+        state.shell.setup = Setup { slate: true, pairing: true, hosted: true };
+        let set_up_rows = choices(&state, &blank);
+        assert_eq!(set_up_rows.iter().filter(|i| private[..2].contains(&i.name.as_str())).count(), 2);
         assert!(!export_rows.iter().any(|i| i.name == "Enter frame"));
 
         // Menu change invalidates meta_stamp and serves the right menu items.

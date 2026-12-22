@@ -272,7 +272,8 @@ pub fn confine_existing_file(root: &Path, candidate: &Path) -> Result<PathBuf, S
             candidate.display()
         ));
     }
-    Ok(canonical_candidate)
+    // Not the canonical path: on Windows that starts with `\\?\`, which the file readers refuse.
+    Ok(resolved)
 }
 
 /// Ensures `root.join(rel)` exists as a real non-symlink directory confined within `root`.
@@ -297,6 +298,26 @@ pub(crate) fn ensure_non_symlink_dir(root: &Path, rel: &Path) -> Result<PathBuf,
         return Err(format!("Expected non-symlink directory: {}", dir.display()));
     }
     Ok(dir)
+}
+
+/// The largest project, page or saved version the app opens.
+pub(crate) const MAX_SCENE_BYTES: u64 = 256 * 1024 * 1024;
+/// The largest flow or board file.
+pub(crate) const MAX_SIDE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// `fs::read` that refuses a file over `max_bytes` instead of filling memory with it.
+pub(crate) fn read_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut buf = Vec::with_capacity(size.min(max_bytes) as usize);
+    if size <= max_bytes {
+        file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    }
+    if size > max_bytes || buf.len() as u64 > max_bytes {
+        let limit = max_bytes / (1024 * 1024);
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the file is larger than {limit} MB")));
+    }
+    Ok(buf)
 }
 
 /// Reads a regular non-symlink file with a hard byte cap to prevent OOM DoS.
@@ -356,7 +377,21 @@ fn is_public_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_public_ip(IpAddr::V4(v4));
             }
-            let s0 = v6.segments()[0];
+            let [s0, s1, s2, .., s6, s7] = v6.segments();
+            let v4 = |hi: u16, lo: u16| {
+                let ([a, b], [c, d]) = (hi.to_be_bytes(), lo.to_be_bytes());
+                is_public_ip(IpAddr::from([a, b, c, d]))
+            };
+            // Addresses that carry an IPv4 address inside: NAT64, 6to4 and the old compatible form.
+            if s0 == 0x64 && s1 == 0xff9b {
+                return s2 == 0 && v4(s6, s7);
+            }
+            if s0 == 0x2002 {
+                return v4(s1, s2);
+            }
+            if v6.segments()[..6] == [0; 6] {
+                return v4(s6, s7);
+            }
             let is_ula = (s0 & 0xfe00) == 0xfc00;
             let is_link_local = (s0 & 0xffc0) == 0xfe80;
             let is_site_local = (s0 & 0xffc0) == 0xfec0;
@@ -449,9 +484,177 @@ pub fn validate_public_https_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+const MAX_REDIRECTS: usize = 3;
+/// Room after the body for the status line and the next address.
+const REPLY_TAIL: u64 = 8 * 1024;
+
+/// A GET from the public web.
+pub(crate) struct WebGet<'a> {
+    pub url: &'a str,
+    pub accept: &'a str,
+    pub bearer: Option<&'a str>,
+    pub max_bytes: usize,
+    /// The person typed this server into their settings, so it may be on their own network.
+    pub own_server: bool,
+}
+
+#[derive(Debug)]
+struct WebReply {
+    body: Vec<u8>,
+    status: u16,
+    next: String,
+}
+
+/// Downloads `get.url` with the system `curl`. Every hop must be a public address, curl connects to
+/// the address that was checked, and the download stops at the size limit.
+pub(crate) fn fetch_public(get: &WebGet) -> Result<Vec<u8>, String> {
+    fetch_with(get, &resolve_host, &|url, pin, bearer| curl_once(get, url, pin, bearer))
+}
+
+fn host_and_port(url: &str) -> Result<(String, u16), String> {
+    validate_public_https_url(url)?;
+    let rest = &url["https://".len()..];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let (host, port) = match authority.rfind(':').filter(|i| !authority[*i..].contains(']')) {
+        Some(i) => (&authority[..i], authority[i + 1..].parse().map_err(|_| "Invalid port in URL")?),
+        None => (authority, 443),
+    };
+    // curl reads these spellings its own way, so the address it uses could differ from the one checked.
+    if host.ends_with('.') || host.contains('%') || !host.is_ascii() {
+        return Err(format!("URL host '{host}' is not a plain host name"));
+    }
+    Ok((host.to_ascii_lowercase(), port))
+}
+
+fn resolve_host(host: &str, port: u16) -> Result<Vec<IpAddr>, String> {
+    use std::net::ToSocketAddrs;
+    (host, port)
+        .to_socket_addrs()
+        .map(|found| found.map(|a| a.ip()).collect())
+        .map_err(|e| format!("Could not find '{host}': {e}"))
+}
+
+type Resolve<'a> = &'a dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String>;
+type Send<'a> = &'a dyn Fn(&str, Option<&str>, Option<&str>) -> Result<WebReply, String>;
+
+fn fetch_with(get: &WebGet, resolve: Resolve, send: Send) -> Result<Vec<u8>, String> {
+    let first = host_and_port(get.url)?;
+    let mut url = get.url.to_owned();
+    for _ in 0..=MAX_REDIRECTS {
+        let at = host_and_port(&url)?;
+        let same = at == first;
+        let (host, port) = &at;
+        let literal = host.starts_with('[') || host.parse::<IpAddr>().is_ok();
+        let pin = if literal || (get.own_server && same) {
+            None
+        } else {
+            let found = resolve(host, *port)?;
+            if found.is_empty() || !found.iter().all(|ip| is_public_ip(*ip)) {
+                return Err(format!("'{host}' is not on the public internet"));
+            }
+            let list: Vec<String> = found
+                .iter()
+                .map(|ip| if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() })
+                .collect();
+            Some(format!("{host}:{port}:{}", list.join(",")))
+        };
+        let reply = send(&url, pin.as_deref(), get.bearer.filter(|_| same))?;
+        if reply.body.len() > get.max_bytes {
+            return Err(too_big(get.max_bytes));
+        }
+        match reply.status {
+            200..=299 => return Ok(reply.body),
+            300..=399 if !reply.next.is_empty() => url = reply.next,
+            code => return Err(format!("Request failed (HTTP {code})")),
+        }
+    }
+    Err("Request failed: too many redirects".into())
+}
+
+fn too_big(max: usize) -> String {
+    format!("The download is larger than {} KB", max / 1024)
+}
+
+/// Splits curl's output into the body and the `status next-address` line, reading no further than
+/// the limit allows.
+fn read_reply(out: impl io::Read, max: usize) -> Result<WebReply, String> {
+    let cap = max as u64 + REPLY_TAIL;
+    let mut body = Vec::new();
+    out.take(cap).read_to_end(&mut body).map_err(|e| format!("Download failed: {e}"))?;
+    if body.len() as u64 >= cap {
+        return Err(too_big(max));
+    }
+    let cut = body.iter().rposition(|b| *b == b'\n').ok_or("Download failed: no answer")?;
+    let tail = String::from_utf8_lossy(&body[cut + 1..]).into_owned();
+    body.truncate(cut);
+    let (status, next) = tail.split_once(' ').unwrap_or((&tail, ""));
+    Ok(WebReply {
+        body,
+        status: status.parse().map_err(|_| "Download failed: no answer")?,
+        next: next.trim().to_owned(),
+    })
+}
+
+fn curl_once(get: &WebGet, url: &str, pin: Option<&str>, bearer: Option<&str>) -> Result<WebReply, String> {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = quiet_command(if cfg!(windows) { "curl.exe" } else { "curl" });
+    cmd.args(["-fsS", "--globoff", "--proto", "=https", "--max-redirs", "0", "--max-time", "15"]);
+    cmd.args(["--max-filesize", &get.max_bytes.to_string()]);
+    cmd.args(["-H", "User-Agent: AtomicDesignStudio/0.1 (+https://atomic.local)"]);
+    cmd.args(["-H", &format!("Accept: {}", get.accept)]);
+    cmd.args(["-w", "\n%{http_code} %{redirect_url}"]);
+    if let Some(pin) = pin {
+        cmd.args(["--resolve", pin]);
+    }
+    // The token goes through stdin so it never shows in the process list.
+    cmd.args(["--config", "-", "--url", url]);
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+    if let (Some(mut stdin), Some(tok)) = (child.stdin.take(), bearer) {
+        let quoted = tok.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = stdin.write_all(format!("header = \"Authorization: Bearer {quoted}\"\n").as_bytes());
+    }
+    let reply = read_reply(child.stdout.take().ok_or("Failed to read from curl")?, get.max_bytes);
+    if reply.is_err() {
+        let _ = child.kill();
+    }
+    let done = child.wait_with_output().map_err(|e| format!("Failed waiting for curl: {e}"))?;
+    if !done.status.success() {
+        let why = String::from_utf8_lossy(&done.stderr);
+        if !why.trim().is_empty() {
+            return Err(format!("Request failed: {}", why.trim().chars().take(200).collect::<String>()));
+        }
+    }
+    reply
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_tools_never_flash_a_console_on_windows() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut folders = vec![src];
+        while let Some(folder) = folders.pop() {
+            for path in std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()) {
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for program in ["\"curl", "curl_bin()", "\"cmd\""] {
+                        let loud = format!("Command::new({program}");
+                        assert!(!text.contains(&loud), "{} runs {program} with a visible console", path.display());
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn unc_and_device_paths_are_rejected() {
@@ -528,5 +731,85 @@ mod tests {
         assert!(confine_existing_file(&root, &inside).is_ok());
 
         let _ = fs::remove_dir_all(base);
+    }
+
+    fn get(url: &str) -> WebGet<'_> {
+        WebGet { url, accept: "*/*", bearer: Some("tok"), max_bytes: 1000, own_server: false }
+    }
+
+    fn reply(status: u16, next: &str) -> Result<WebReply, String> {
+        Ok(WebReply { body: b"hi".to_vec(), status, next: next.into() })
+    }
+
+    #[test]
+    fn web_fetches_refuse_names_and_redirects_to_private_addresses() {
+        let names = |host: &str, _: u16| -> Result<Vec<IpAddr>, String> {
+            Ok(match host {
+                "good.example" | "cdn.example" => vec!["93.184.216.34".parse().unwrap()],
+                // One private answer is enough to refuse the name.
+                "mixed.example" => vec!["93.184.216.34".parse().unwrap(), "10.0.0.8".parse().unwrap()],
+                _ => vec!["127.0.0.1".parse().unwrap()],
+            })
+        };
+        let sent = std::cell::RefCell::new(Vec::new());
+        let send = |url: &str, pin: Option<&str>, bearer: Option<&str>| {
+            sent.borrow_mut().push((url.to_owned(), pin.map(str::to_owned), bearer.map(str::to_owned)));
+            match url {
+                "https://good.example/private" => reply(302, "https://inside.example/"),
+                "https://good.example/metadata" => reply(302, "https://169.254.169.254/"),
+                "https://good.example/plain" => reply(302, "http://good.example/"),
+                "https://good.example/cdn" => reply(302, "https://cdn.example/a.png"),
+                "https://good.example/loop" => reply(302, "https://good.example/loop"),
+                _ => reply(200, ""),
+            }
+        };
+        for bad in ["https://inside.example/", "https://mixed.example/", "https://good.example./", "https://g%6fod.example/"] {
+            assert!(fetch_with(&get(bad), &names, &send).is_err(), "{bad}");
+        }
+        assert!(sent.borrow().is_empty(), "nothing is sent to a refused host");
+        for bad in ["private", "metadata", "plain", "loop"] {
+            assert!(fetch_with(&get(&format!("https://good.example/{bad}")), &names, &send).is_err(), "{bad}");
+        }
+        assert!(sent.borrow().iter().all(|(url, ..)| url.starts_with("https://good.example/")));
+
+        // A public redirect works, connects to the checked address and leaves the token behind.
+        sent.borrow_mut().clear();
+        assert_eq!(fetch_with(&get("https://good.example/cdn"), &names, &send).unwrap(), b"hi");
+        let last = sent.borrow().last().cloned().unwrap();
+        assert_eq!(last, ("https://cdn.example/a.png".into(), Some("cdn.example:443:93.184.216.34".into()), None));
+        assert_eq!(sent.borrow()[0].2.as_deref(), Some("tok"));
+
+        // A server the person set up may be on their own network, but may not send us elsewhere on it.
+        let own = |url| WebGet { own_server: true, ..get(url) };
+        assert!(fetch_with(&own("https://box.example/"), &names, &send).is_ok());
+        assert!(fetch_with(&own("https://good.example/private"), &names, &send).is_err());
+    }
+
+    #[test]
+    fn web_fetches_stop_reading_at_the_size_limit() {
+        struct Endless(u64);
+        impl io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'x');
+                self.0 += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        let mut endless = Endless(0);
+        assert!(read_reply(&mut endless, 1000).unwrap_err().contains("larger"));
+        assert!(endless.0 <= 1000 + REPLY_TAIL, "read {} bytes", endless.0);
+
+        let ok = read_reply(&b"line\nbody\n302 https://a.example/x"[..], 1000).unwrap();
+        assert_eq!((ok.body.as_slice(), ok.status, ok.next.as_str()), (&b"line\nbody"[..], 302, "https://a.example/x"));
+    }
+
+    #[test]
+    fn private_addresses_inside_ipv6_are_not_public() {
+        for bad in ["::127.0.0.1", "64:ff9b::10.0.0.1", "64:ff9b:1::1", "2002:7f00:1::", "::ffff:192.168.0.1"] {
+            assert!(!is_public_ip(bad.parse().unwrap()), "{bad}");
+        }
+        for good in ["64:ff9b::93.184.216.34", "2606:4700::1111", "2002:5db8:d822::"] {
+            assert!(is_public_ip(good.parse().unwrap()), "{good}");
+        }
     }
 }

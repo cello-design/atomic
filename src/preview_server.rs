@@ -80,9 +80,8 @@ pub(crate) struct PreviewServer {
     port: u16,
     stop: Arc<AtomicBool>,
     #[cfg(test)]
-    rev: Arc<AtomicU64>,
+    watch: Arc<FileWatch>,
     accept_thread: Option<JoinHandle<()>>,
-    watcher_thread: Option<JoinHandle<()>>,
 }
 
 impl PreviewServer {
@@ -100,31 +99,20 @@ impl PreviewServer {
             .port();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let rev = Arc::new(AtomicU64::new(1));
+        let watch = Arc::new(FileWatch::new(atomic_json.clone()));
         let config = Arc::new(ServerConfig {
-            atomic_json: atomic_json.clone(),
+            atomic_json,
             default_component_id,
             flow_mode,
         });
 
-        let watcher_thread = {
-            let stop = Arc::clone(&stop);
-            let rev = Arc::clone(&rev);
-            let watch_atomic = atomic_json;
-            let watch_style = style_json_for(&watch_atomic);
-            thread::Builder::new()
-                .name("atomic-preview-watch".into())
-                .spawn(move || watcher_loop(watch_atomic, watch_style, stop, rev))
-                .map_err(|e| format!("failed to spawn preview watcher thread: {e}"))?
-        };
-
         let accept_thread = {
             let stop = Arc::clone(&stop);
-            let rev = Arc::clone(&rev);
+            let watch = Arc::clone(&watch);
             let config = Arc::clone(&config);
             thread::Builder::new()
                 .name("atomic-preview-http".into())
-                .spawn(move || accept_loop(listener, port, stop, rev, config))
+                .spawn(move || accept_loop(listener, port, stop, watch, config))
                 .map_err(|e| format!("failed to spawn preview server thread: {e}"))?
         };
 
@@ -132,9 +120,8 @@ impl PreviewServer {
             port,
             stop,
             #[cfg(test)]
-            rev,
+            watch,
             accept_thread: Some(accept_thread),
-            watcher_thread: Some(watcher_thread),
         })
     }
 
@@ -148,7 +135,7 @@ impl PreviewServer {
 
     #[cfg(test)]
     pub(crate) fn rev(&self) -> u64 {
-        self.rev.load(Ordering::Acquire)
+        self.watch.rev.load(Ordering::Acquire)
     }
 }
 
@@ -161,9 +148,6 @@ impl Drop for PreviewServer {
             Duration::from_millis(200),
         );
         if let Some(handle) = self.accept_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.watcher_thread.take() {
             let _ = handle.join();
         }
     }
@@ -402,47 +386,38 @@ pub(crate) fn export_tokens_css(root: &Path, pack: &StylePack) -> String {
     out
 }
 
-fn watcher_loop(
+/// Counts changes to `atomic.json` and `style.json`. Nothing polls it on its own: an open page's
+/// event stream checks the files, so a preview with no browser connected does no work.
+struct FileWatch {
     atomic_json: PathBuf,
     style_json: PathBuf,
-    stop: Arc<AtomicBool>,
-    rev: Arc<AtomicU64>,
-) {
-    let mut last_key = (
-        recent::file_mtime_key(&atomic_json),
-        recent::file_mtime_key(&style_json),
-    );
-    while !stop.load(Ordering::Acquire) {
-        sleep_interruptible(&stop, Duration::from_millis(WATCH_POLL_MS));
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        let cur_key = (
-            recent::file_mtime_key(&atomic_json),
-            recent::file_mtime_key(&style_json),
-        );
-        if cur_key != last_key {
-            // Debounce rapid multi-file saves (e.g. atomic.json + style.json written together).
-            sleep_interruptible(&stop, Duration::from_millis(WATCH_DEBOUNCE_MS));
-            if stop.load(Ordering::Acquire) {
-                break;
-            }
-            last_key = (
-                recent::file_mtime_key(&atomic_json),
-                recent::file_mtime_key(&style_json),
-            );
-            rev.fetch_add(1, Ordering::AcqRel);
-        }
-    }
+    seen: Mutex<FileKeys>,
+    rev: AtomicU64,
 }
 
-fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
-    let slice = Duration::from_millis(30);
-    let mut remaining = total;
-    while !remaining.is_zero() && !stop.load(Ordering::Acquire) {
-        let step = remaining.min(slice);
-        thread::sleep(step);
-        remaining = remaining.saturating_sub(step);
+type FileKeys = [(u64, u128); 2];
+
+impl FileWatch {
+    fn new(atomic_json: PathBuf) -> Self {
+        let style_json = style_json_for(&atomic_json);
+        let watch = Self { atomic_json, style_json, seen: Mutex::default(), rev: AtomicU64::new(1) };
+        *watch.seen.lock().unwrap() = watch.keys();
+        watch
+    }
+
+    fn keys(&self) -> FileKeys {
+        [recent::file_mtime_key(&self.atomic_json), recent::file_mtime_key(&self.style_json)]
+    }
+
+    /// The current revision, after counting any change saved since the last look.
+    fn check(&self) -> u64 {
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = self.keys();
+        if *seen != now {
+            *seen = now;
+            self.rev.fetch_add(1, Ordering::AcqRel);
+        }
+        self.rev.load(Ordering::Acquire)
     }
 }
 
@@ -450,7 +425,7 @@ fn accept_loop(
     listener: TcpListener,
     port: u16,
     stop: Arc<AtomicBool>,
-    rev: Arc<AtomicU64>,
+    watch: Arc<FileWatch>,
     config: Arc<ServerConfig>,
 ) {
     let active_conns = Arc::new(AtomicUsize::new(0));
@@ -473,14 +448,14 @@ fn accept_loop(
             continue;
         };
         let stop = Arc::clone(&stop);
-        let rev = Arc::clone(&rev);
+        let watch = Arc::clone(&watch);
         let config = Arc::clone(&config);
         let active_sse = Arc::clone(&active_sse);
         let _ = thread::Builder::new()
             .name("atomic-preview-conn".into())
             .spawn(move || {
                 let _guard = conn_guard;
-                handle_connection(stream, port, stop, rev, config, active_sse);
+                handle_connection(stream, port, stop, watch, config, active_sse);
             });
     }
 }
@@ -606,7 +581,7 @@ fn handle_connection(
     mut stream: TcpStream,
     port: u16,
     stop: Arc<AtomicBool>,
-    rev: Arc<AtomicU64>,
+    watch: Arc<FileWatch>,
     config: Arc<ServerConfig>,
     active_sse: Arc<AtomicUsize>,
 ) {
@@ -735,7 +710,7 @@ fn handle_connection(
                 .and_then(|raw| serde_json::from_str::<BTreeMap<String, PropValue>>(raw).ok());
             match build_preview_snapshot(
                 &config.atomic_json,
-                rev.load(Ordering::Acquire),
+                watch.check(),
                 comp_override,
                 mode_override,
                 props_override.as_ref(),
@@ -784,7 +759,7 @@ fn handle_connection(
                 );
                 return;
             };
-            serve_sse(&mut stream, &stop, &rev);
+            serve_sse(&mut stream, &stop, &watch);
         }
         p if p.starts_with("/fonts/") => {
             serve_project_font(
@@ -1009,7 +984,7 @@ fn write_http_response_with_cache(
     stream.flush()
 }
 
-fn serve_sse(stream: &mut TcpStream, stop: &AtomicBool, rev: &AtomicU64) {
+fn serve_sse(stream: &mut TcpStream, stop: &AtomicBool, watch: &FileWatch) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let headers = "HTTP/1.1 200 OK\r\n\
                    Content-Type: text/event-stream\r\n\
@@ -1024,7 +999,7 @@ fn serve_sse(stream: &mut TcpStream, stop: &AtomicBool, rev: &AtomicU64) {
         return;
     }
 
-    let mut last_rev = rev.load(Ordering::Acquire);
+    let mut last_rev = watch.check();
     let initial = format!("event: rev\ndata: {{\"rev\":{last_rev}}}\n\n");
     if stream.write_all(initial.as_bytes()).is_err() || stream.flush().is_err() {
         return;
@@ -1036,8 +1011,11 @@ fn serve_sse(stream: &mut TcpStream, stop: &AtomicBool, rev: &AtomicU64) {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let current_rev = rev.load(Ordering::Acquire);
+        let mut current_rev = watch.check();
         if current_rev != last_rev {
+            // Let a save that writes both files finish before the page reloads.
+            thread::sleep(Duration::from_millis(WATCH_DEBOUNCE_MS));
+            current_rev = watch.check();
             last_rev = current_rev;
             let msg = format!("event: rev\ndata: {{\"rev\":{current_rev}}}\n\n");
             if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
@@ -4859,7 +4837,7 @@ pub(crate) fn validate_preview_url(url: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    if url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://") {
+    if url.get(..7).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://")) {
         if url.contains('\0') {
             return Err("file:// preview URL contains a NUL byte".into());
         }
@@ -4948,6 +4926,17 @@ pub(crate) fn open_preview_url(url: &str, browser: &PreviewBrowser) -> Result<()
         validate_custom_browser_path(path)?;
     }
     open_preview_url_platform(url, browser)
+}
+
+/// Opens a public `https://` page in the system browser, never through a shell.
+pub(crate) fn open_web_page(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Only https pages can be opened".into());
+    }
+    if crate::headless::blocked("open a web page") {
+        return Err("Browser disabled".into());
+    }
+    open_preview_url_platform(url, &PreviewBrowser::SystemDefault)
 }
 
 #[cfg(target_os = "windows")]
@@ -5305,6 +5294,36 @@ mod tests {
             assert_eq!(status, 403, "expected 403 for request: {bad_req:?}");
             assert!(body.contains("Forbidden"));
         }
+    }
+
+    #[test]
+    fn preview_server_rests_until_a_browser_connects_then_reports_saves() {
+        let proj = TempProject::new("rest");
+        let server = PreviewServer::start(proj.atomic_json.clone(), None, false).expect("start preview server");
+        let port = server.port();
+        let save = |name: &str| {
+            let mut scene: Value = serde_json::from_slice(&fs::read(&proj.atomic_json).unwrap()).unwrap();
+            scene["note"] = json!(name);
+            fs::write(&proj.atomic_json, scene.to_string()).unwrap();
+        };
+
+        // With no browser open, a save is not even looked at.
+        save("one");
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(server.rev(), 1);
+
+        // A page that opens later still starts from the latest save.
+        let (_, body) = send_raw_http(port, &format!("GET /api/preview.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["rev"], 2);
+
+        let mut events = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        events.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        events.write_all(format!("GET /events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes()).unwrap();
+        let mut lines = BufReader::new(events).lines();
+        let mut next = || lines.by_ref().map(Result::unwrap).find(|l| l.starts_with("data:")).unwrap();
+        assert_eq!(next(), "data: {\"rev\":2}");
+        save("a longer second save");
+        assert_eq!(next(), "data: {\"rev\":3}");
     }
 
     #[test]

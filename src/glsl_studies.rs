@@ -17,7 +17,6 @@ use crate::shader_guard;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 const CATALOG_JSON: &str = include_str!("../assets/glsl-studies-index.json");
@@ -447,38 +446,15 @@ pub fn transpile_glsl_to_atomic_wgsl(study: &StudyEntry, glsl: &str) -> Transpil
 
 fn fetch_https_text(url: &str) -> Result<String, String> {
     let url = validate_https_url(url)?;
-    let out = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "3",
-            "--max-time",
-            "15",
-            "--max-filesize",
-            &MAX_GLSL_BYTES.to_string(),
-            "-H",
-            "User-Agent: Atomic-Sourcing/1.0",
-            &url,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Could not invoke curl: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(if err.is_empty() {
-            format!("HTTPS fetch failed ({})", out.status)
-        } else {
-            format!("HTTPS fetch failed: {}", err.chars().take(160).collect::<String>())
-        });
-    }
-    if out.stdout.len() > MAX_GLSL_BYTES {
-        return Err("Downloaded GLSL study exceeded 512 KiB safety cap".into());
-    }
-    String::from_utf8(out.stdout).map_err(|_| "Downloaded GLSL file is not valid UTF-8".into())
+    let bytes = crate::encoding::fetch_public(&crate::encoding::WebGet {
+        url: &url,
+        accept: "*/*",
+        bearer: None,
+        max_bytes: MAX_GLSL_BYTES,
+        own_server: false,
+    })
+    .map_err(|e| format!("HTTPS fetch failed: {e}"))?;
+    String::from_utf8(bytes).map_err(|_| "Downloaded GLSL file is not valid UTF-8".into())
 }
 
 fn taste_bank_shaders_dir() -> PathBuf {
@@ -541,7 +517,6 @@ pub fn import_study_with_glsl(
             "Copyright (c) 2026 {MIT_CREATOR} (MIT) — https://github.com/gokayfem/glsl-studies"
         ),
         adapter: "glsl_studies".into(),
-        tabor_inbox_id: None,
     };
 
     atomic_write(&glsl_path, glsl_source.as_bytes()).map_err(|e| e.to_string())?;

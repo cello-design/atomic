@@ -55,7 +55,7 @@ pub(in crate::view) enum WakeReason {
     Decorative,
     /// User-driven or timeline animation (camera glide, LOD settle, sequence playback, live motion).
     ActiveAnimation,
-    /// In-flight async job (export, agent worker, Tabor publish, thumbnail decode, picker warm-up).
+    /// In-flight async job (export, agent worker, thumbnail decode, picker warm-up).
     BackgroundJob,
     /// Periodic external-change check (disk sync, remote session/peer, presence, idle audit).
     ExternalPoll,

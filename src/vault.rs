@@ -3,7 +3,8 @@
 //! Zero external HTTP crates: uses pure `std::net::TcpStream` HTTP/1.1 over the user's private
 //! Tailscale/LAN vault (configured strictly in device-local `<app-data>/vault.json`, never in git).
 //! Supports content-addressed blob deduplication, thumbnail syncing, automatic background push on
-//! save/MCP commit, pull-on-open, and 3-way `reconcile::merge` on concurrent offline edits.
+//! save/MCP commit, pull-on-open, and 3-way merges of concurrent offline edits. A sync never
+//! replaces a file changed here since the last one: it merges, or keeps both versions.
 
 use crate::pack::{StylePack, atomic_write};
 use crate::scene::Scene;
@@ -14,6 +15,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 const VAULT_CONFIG_FILE: &str = "vault.json";
@@ -98,6 +101,9 @@ pub(crate) struct LocalSyncState {
     pub synced_rev: u64,
     #[serde(default)]
     pub last_sync_ms: u64,
+    /// What each file was at `synced_rev`, by checksum. A file that differs was changed here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<String, String>,
 }
 
 pub(crate) fn config_path() -> Option<PathBuf> {
@@ -153,7 +159,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-const MAX_VAULT_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
+/// Every file Atomic uploads must be able to come back, with room for the response headers.
+const MAX_VAULT_RESPONSE_BYTES: u64 = MAX_UPLOAD_FILE_BYTES + 1024 * 1024;
 
 pub(crate) fn is_private_or_tailscale_ip(ip: std::net::IpAddr) -> bool {
     match ip {
@@ -321,16 +328,17 @@ fn is_syncable_rel_path(rel: &str) -> bool {
     if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
         return false;
     }
+    // Windows and macOS don't tell capitals apart, so `.Git` is the same folder there.
     if matches!(
-        parts[0],
+        parts[0].to_ascii_lowercase().as_str(),
         ".atomic-history"
             | ".atomic-generated"
             | ".atomic-session"
             | ".atomic-branches"
-            | ".git"
             | "node_modules"
             | "target"
-    ) {
+    ) || parts.iter().any(|p| p.eq_ignore_ascii_case(".git"))
+    {
         return false;
     }
     let lower = rel.to_ascii_lowercase();
@@ -417,7 +425,14 @@ fn put_blob(cfg: &VaultConfig, sha: &str, bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+fn is_sha(sha: &str) -> bool {
+    sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn get_blob(cfg: &VaultConfig, sha: &str) -> Result<Vec<u8>, String> {
+    if !is_sha(sha) {
+        return Err("The Vault sent an invalid checksum".into());
+    }
     let resp = http_request(cfg, "GET", &format!("/v1/blobs/{sha}"), None, None)?;
     if resp.status != 200 {
         return Err(format!("GET blob {sha} failed ({})", resp.status));
@@ -429,7 +444,50 @@ fn get_blob(cfg: &VaultConfig, sha: &str) -> Result<Vec<u8>, String> {
     Ok(resp.body)
 }
 
+fn check_project_id(project_id: &str) -> Result<(), String> {
+    if crate::recent::is_safe_project_id(project_id) {
+        Ok(())
+    } else {
+        Err("This project's id has characters the Vault can't use".into())
+    }
+}
+
+/// A path that stays inside its folder. Windows gives extra meaning to some names, so there
+/// those don't count.
+fn is_plain_rel_path(rel: &str, windows: bool) -> bool {
+    !rel.is_empty()
+        && rel.len() <= 512
+        && rel.split('/').all(|part| {
+            let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+            !matches!(part, "" | "." | "..")
+                && !part.contains('\\')
+                && !part.chars().any(char::is_control)
+                && !(windows
+                    && (part.ends_with(['.', ' '])
+                        || part.contains([':', '*', '?', '"', '<', '>', '|'])
+                        || crate::pages::is_windows_reserved_stem(&stem)))
+        })
+        && Path::new(rel).components().all(|c| matches!(c, Component::Normal(_)))
+}
+
+/// Refuses a manifest for another project, or one that names files outside the project folder.
+fn check_manifest(manifest: &VaultManifest, project_id: &str) -> Result<(), String> {
+    if manifest.project_id != project_id {
+        return Err("The Vault answered with another project".into());
+    }
+    for (rel, entry) in &manifest.files {
+        if !is_plain_rel_path(rel, cfg!(windows)) {
+            return Err(format!("The Vault has a file with an unsafe name, so nothing was changed here: {rel:?}"));
+        }
+        if !is_sha(&entry.sha256) {
+            return Err("The Vault sent an invalid checksum".into());
+        }
+    }
+    Ok(())
+}
+
 fn get_manifest(cfg: &VaultConfig, project_id: &str, rev: Option<u64>) -> Result<VaultManifest, String> {
+    check_project_id(project_id)?;
     let ep = match rev {
         Some(r) => format!("/v1/projects/{project_id}?rev={r}"),
         None => format!("/v1/projects/{project_id}"),
@@ -438,7 +496,9 @@ fn get_manifest(cfg: &VaultConfig, project_id: &str, rev: Option<u64>) -> Result
     if resp.status != 200 {
         return Err(format!("GET manifest {project_id} failed ({})", resp.status));
     }
-    serde_json::from_slice(&resp.body).map_err(|e| format!("Invalid vault manifest: {e}"))
+    let manifest = serde_json::from_slice(&resp.body).map_err(|e| format!("Invalid vault manifest: {e}"))?;
+    check_manifest(&manifest, project_id)?;
+    Ok(manifest)
 }
 
 pub(crate) fn fetch_index(cfg: &VaultConfig) -> Result<Vec<VaultProjectSummary>, String> {
@@ -451,8 +511,10 @@ pub(crate) fn fetch_index(cfg: &VaultConfig) -> Result<Vec<VaultProjectSummary>,
         #[serde(default)]
         projects: Vec<VaultProjectSummary>,
     }
-    let idx: IndexResp =
+    let mut idx: IndexResp =
         serde_json::from_slice(&resp.body).map_err(|e| format!("Invalid vault index JSON: {e}"))?;
+
+    idx.projects.retain(|p| crate::recent::is_safe_project_id(&p.project_id));
 
     // Warm missing Home thumbnails from Vault blobs (<= 256 KB each) so remote projects render immediately!
     if !cfg!(test) {
@@ -490,12 +552,20 @@ fn safe_folder_name(name: &str, fallback_id: &str) -> String {
             break;
         }
     }
-    let trimmed = out.trim().trim_matches('.').to_owned();
+    // Dots and spaces at either end are special to some systems, together as well.
+    let trimmed = out.trim_matches([' ', '.']).to_owned();
     if trimmed.is_empty() {
-        fallback_id.chars().take(16).collect()
-    } else {
+        format!("Project-{}", short_id(fallback_id, 16))
+    } else if is_plain_rel_path(&trimmed, true) {
         trimmed
+    } else {
+        format!("Project-{trimmed}")
     }
+}
+
+/// The start of a project id, with only characters that are safe in a folder name.
+fn short_id(id: &str, len: usize) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(len).collect()
 }
 
 pub(crate) fn local_target_dir_for(cfg: &VaultConfig, summary: &VaultProjectSummary) -> PathBuf {
@@ -515,8 +585,7 @@ pub(crate) fn local_target_dir_for(cfg: &VaultConfig, summary: &VaultProjectSumm
         && !sc.project_id.is_empty()
         && sc.project_id != summary.project_id
     {
-        let short: String = summary.project_id.chars().take(6).collect();
-        return base_dir.join(format!("{folder}-{short}"));
+        return base_dir.join(format!("{folder}-{}", short_id(&summary.project_id, 6)));
     }
     candidate
 }
@@ -530,83 +599,340 @@ fn project_name_for(root: &Path) -> String {
         .to_owned()
 }
 
-fn try_reconcile_conflict(
+/// One sync at a time per project, across threads and across Atomic processes. Held until dropped.
+/// A folder that can't be locked still syncs.
+fn sync_lock(root: &Path) -> Option<fs::File> {
+    let dir = root.join(".atomic-session");
+    fs::create_dir_all(&dir).ok()?;
+    let file = fs::File::options().create(true).write(true).truncate(false).open(dir.join("vault.lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+fn sha_on_disk(path: &Path) -> Option<String> {
+    fs::read(path).ok().map(|b| sha256_hex(&b))
+}
+
+/// What pushes had to say about two versions, by project folder, until a window shows it. Saves
+/// push in the background, so there is nobody to return it to.
+static NOTES: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+fn note(root: &Path, text: String) {
+    NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(root.to_owned(), text);
+}
+
+/// The message about the project in `root`, once.
+pub(crate) fn take_note(root: &Path) -> Option<String> {
+    NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(root)
+}
+
+/// The same for the project of an open page. Cheap enough for every frame.
+pub(crate) fn take_note_for(file: &Path) -> Option<String> {
+    if NOTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty() {
+        return None;
+    }
+    take_note(&crate::pages::project_root_for(file)?)
+}
+
+/// One file a sync wants to write.
+struct Change {
+    rel: String,
+    /// Checksum of the file the sync read, `None` when there was none.
+    before: Option<String>,
+    /// New contents, `None` to leave the file here alone.
+    write: Option<Vec<u8>>,
+    /// The Vault's version, when it could not be merged in full.
+    copy: Option<Vec<u8>>,
+}
+
+/// Writes every change, if all those files are still as the sync read them. A save that landed
+/// meanwhile is newer work, so then nothing is written and the next sync merges it.
+fn apply_changes(root: &Path, changes: &[Change]) -> Result<(), String> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let _lock = crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "The project is being saved. Try syncing again.")?;
+    let _pages = if changes.iter().any(|c| c.rel == crate::pages::MANIFEST_FILE) {
+        Some(crate::pages::lock_manifest(root)?)
+    } else {
+        None
+    };
+    for change in changes {
+        let path = root.join(&change.rel);
+        crate::pages::reject_links_inside(root, &path)?;
+        if sha_on_disk(&path) != change.before {
+            return Err("The project was saved during the sync, so your copy was kept.".into());
+        }
+    }
+    for Change { rel, copy, .. } in changes {
+        if let Some(bytes) = copy {
+            // A page's other version goes where Versions lists it.
+            let kept = if rel.starts_with("pages/") {
+                atomic_write(&crate::history::new_path(&root.join(rel), "vault-conflict"), bytes)
+            } else {
+                crate::reconcile::keep_copy(root, "conflicts", rel, bytes).map(drop)
+            };
+            kept.map_err(|e| format!("Not synced. Could not keep a copy of the Vault's {rel}: {e}"))?;
+        }
+    }
+    for Change { rel, write, .. } in changes {
+        if let Some(bytes) = write {
+            let path = root.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            atomic_write(&path, bytes).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn is_scene(rel: &str) -> bool {
+    rel == "atomic.json" || (rel.starts_with("pages/") && rel.ends_with(".json"))
+}
+
+fn read_scene(root: &Path, bytes: &[u8]) -> Result<Scene, String> {
+    let mut scene: Scene = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    scene.root = Some(root.to_path_buf());
+    Ok(scene)
+}
+
+/// Refuses a file from the Vault that Atomic could not open.
+fn check_incoming(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let checked = if is_scene(rel) {
+        read_scene(root, bytes).map(drop)
+    } else if rel == "style.json" {
+        serde_json::from_slice::<StylePack>(bytes).map(drop).map_err(|e| e.to_string())
+    } else if rel == crate::pages::MANIFEST_FILE {
+        serde_json::from_slice::<crate::pages::PageManifest>(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|list| list.pages.iter().try_for_each(|p| crate::pages::validate_page_file(&p.file)))
+    } else {
+        Ok(())
+    };
+    checked.map_err(|e| format!("The Vault's {rel} can't be read, so nothing was changed here. ({e})"))
+}
+
+/// Merges one file both sides changed. True when a clash left something of `theirs` out. `None`
+/// when the two can't be merged at all.
+fn merge_file(root: &Path, rel: &str, base: Option<&[u8]>, mine: &[u8], theirs: &[u8]) -> Option<(Vec<u8>, bool)> {
+    fn read<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+        serde_json::from_slice(bytes).ok()
+    }
+    let pretty = |v: serde_json::Result<Vec<u8>>| v.ok();
+    if is_scene(rel) {
+        let (mine_scene, theirs) = (read_scene(root, mine).ok()?, read_scene(root, theirs).ok()?);
+        if crate::reconcile::same(&mine_scene, &theirs) {
+            return Some((mine.to_vec(), false));
+        }
+        let base = read_scene(root, base?).ok()?;
+        // Font lookups are per thread, and the merged page is checked with them.
+        crate::lettering::register_project_fonts(root);
+        let merged = crate::reconcile::merge(&base, &mine_scene, &theirs).ok()?;
+        return Some((pretty(serde_json::to_vec_pretty(&merged))?, false));
+    }
+    // Without the last synced version nothing counts as removed, so both sides' items stay.
+    match rel {
+        "board.json" => {
+            let load = |bytes| {
+                read::<crate::moodboard::Board>(bytes).map(|mut board| {
+                    board.sanitize();
+                    board
+                })
+            };
+            let base = base.and_then(load).unwrap_or_default();
+            let (merged, clash) = crate::moodboard::merge(&base, &load(mine)?, &load(theirs)?);
+            Some((pretty(serde_json::to_vec_pretty(&merged))?, clash))
+        }
+        "flow.json" => {
+            let base = base.and_then(read).unwrap_or_default();
+            let (merged, clash) = crate::journey::merge(&base, &read(mine)?, &read(theirs)?);
+            merged.validate().ok()?;
+            Some((pretty(serde_json::to_vec_pretty(&merged))?, clash))
+        }
+        crate::pages::MANIFEST_FILE => {
+            let base = base.and_then(read).unwrap_or_default();
+            let (merged, clash) = crate::pages::merge_manifests(&base, &read(mine)?, &read(theirs)?);
+            Some((pretty(serde_json::to_vec_pretty(&merged))?, clash))
+        }
+        "style.json" => {
+            let (merged, clash) = crate::reconcile::merge_json(Some(&read(base?)?), &read(mine)?, &read(theirs)?);
+            let bytes = pretty(serde_json::to_vec_pretty(&merged))?;
+            read::<StylePack>(&bytes)?;
+            Some((bytes, clash))
+        }
+        _ => None,
+    }
+}
+
+/// What the files were at the last sync. Empty when that is unknown, and then every file that
+/// differs counts as changed on both sides.
+fn last_synced(
     cfg: &VaultConfig,
     root: &Path,
-    current_manifest: &VaultManifest,
-    base_manifest: Option<&VaultManifest>,
-) -> Result<bool, String> {
-    let local_raw = fs::read(root.join("atomic.json")).map_err(|e| e.to_string())?;
-    let local_scene: Scene = serde_json::from_slice(&local_raw).map_err(|e| e.to_string())?;
-    let Some(remote_entry) = current_manifest.files.get("atomic.json") else {
-        return Err("Remote manifest missing atomic.json".into());
+    remote: &VaultManifest,
+    base: Option<&VaultManifest>,
+) -> BTreeMap<String, String> {
+    let hashes = |m: &VaultManifest| m.files.iter().map(|(rel, e)| (rel.clone(), e.sha256.clone())).collect();
+    let Some(state) = read_sync_state(root).filter(|st| st.project_id == remote.project_id && st.synced_rev > 0) else {
+        return BTreeMap::new();
     };
-    let remote_bytes = get_blob(cfg, &remote_entry.sha256)?;
-    let remote_scene: Scene = serde_json::from_slice(&remote_bytes).map_err(|e| e.to_string())?;
-
-    if crate::reconcile::same(&local_scene, &remote_scene) {
-        return Ok(true);
-    }
-
-    if let Some(bm) = base_manifest
-        && let Some(base_entry) = bm.files.get("atomic.json")
-        && let Ok(base_bytes) = get_blob(cfg, &base_entry.sha256)
-        && let Ok(base_scene) = serde_json::from_slice::<Scene>(&base_bytes)
-        && let Ok(merged) = crate::reconcile::merge(&base_scene, &local_scene, &remote_scene)
+    // A Vault that went back, or was started over, no longer has what was synced here.
+    if remote.rev < state.synced_rev
+        || (remote.rev == state.synced_rev
+            && remote.files.iter().any(|(rel, e)| state.files.get(rel).is_some_and(|sha| *sha != e.sha256)))
     {
-        let merged_bytes = serde_json::to_vec_pretty(&merged).map_err(|e| e.to_string())?;
-        atomic_write(&root.join("atomic.json"), &merged_bytes).map_err(|e| e.to_string())?;
-        // Also pull any non-atomic.json files that exist remotely and not locally.
-        for (rel, entry) in &current_manifest.files {
-            if rel == "atomic.json" || !is_syncable_rel_path(rel) {
-                continue;
-            }
-            let dst = root.join(rel);
-            if !dst.is_file()
-                && let Ok(b) = get_blob(cfg, &entry.sha256)
-            {
-                if let Some(parent) = dst.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = atomic_write(&dst, &b);
-            }
+        return BTreeMap::new();
+    }
+    if !state.files.is_empty() {
+        return state.files;
+    }
+    // Synced by an older Atomic, which only noted the revision.
+    if let Some(base) = base.filter(|m| m.rev == state.synced_rev && check_manifest(m, &remote.project_id).is_ok()) {
+        return hashes(base);
+    }
+    get_manifest(cfg, &remote.project_id, Some(state.synced_rev)).map(|m| hashes(&m)).unwrap_or_default()
+}
+
+enum Synced {
+    /// The folder has everything now. The message says which files were kept in both versions.
+    Merged(Option<String>),
+    /// The artwork itself can't be merged. Nothing changed, except that the Vault's version is a
+    /// branch to review.
+    Review(String),
+}
+
+/// Brings the Vault's version into the folder. Files only the Vault changed are replaced, files
+/// only changed here stay, and files both changed are merged or kept in both versions.
+fn bring_in(
+    cfg: &VaultConfig,
+    root: &Path,
+    remote: &VaultManifest,
+    base: Option<&VaultManifest>,
+) -> Result<Synced, String> {
+    if !remote.files.contains_key("atomic.json") {
+        return Err("Remote manifest missing atomic.json".into());
+    }
+    let read_local = |rel: &str| {
+        let path = root.join(rel);
+        crate::pages::reject_links_inside(root, &path)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("Can't read {}: {e}", path.display())),
         }
-        return Ok(true);
+    };
+    let mut known = BTreeMap::new();
+    if let Some(bytes) = read_local("atomic.json")? {
+        let scene = read_scene(root, &bytes)
+            .map_err(|e| format!("The project in {} can't be read, so it was left as it is. ({e})", root.display()))?;
+        let id = scene.project_id.trim();
+        if !id.is_empty() && id != remote.project_id {
+            return Err(format!("{} holds another project, so nothing was changed.", root.display()));
+        }
+        known = last_synced(cfg, root, remote, base);
     }
 
-    // Same-layer conflict: preserve remote scene safely as a non-destructive branch!
-    let remote_style = current_manifest
-        .files
-        .get("style.json")
-        .and_then(|e| get_blob(cfg, &e.sha256).ok())
-        .and_then(|b| serde_json::from_slice::<StylePack>(&b).ok())
-        .unwrap_or_else(crate::pack::editorial_warm);
-    let bid = format!("vault-conflict-r{}", current_manifest.rev);
-    let bf = crate::branches::BranchFile {
+    let mut changes: Vec<Change> = Vec::new();
+    // Artwork first: when that needs a review, the rest waits for it.
+    let main = remote.files.iter().filter(|(rel, _)| *rel == "atomic.json");
+    for (rel, entry) in main.chain(remote.files.iter().filter(|(rel, _)| *rel != "atomic.json")) {
+        if !is_syncable_rel_path(rel) {
+            continue;
+        }
+        let mine = read_local(rel)?;
+        let before = mine.as_deref().map(sha256_hex);
+        let was = known.get(rel);
+        if before.as_ref() == Some(&entry.sha256) || was == Some(&entry.sha256) {
+            // The same, or only changed or removed here.
+            continue;
+        }
+        let theirs = get_blob(cfg, &entry.sha256)?;
+        check_incoming(root, rel, &theirs)?;
+        let Some(mine) = mine.filter(|_| before.as_ref() != was) else {
+            changes.push(Change { rel: rel.clone(), before, write: Some(theirs), copy: None });
+            continue;
+        };
+        let last = was.and_then(|sha| get_blob(cfg, sha).ok());
+        let merged = merge_file(root, rel, last.as_deref(), &mine, &theirs);
+        if merged.is_none() && rel == "atomic.json" {
+            if review_as_branch(cfg, root, remote, theirs)? {
+                return Ok(Synced::Review(format!(
+                    "The Vault has a different version of this project. Yours was kept. Review theirs in Branches ({}). Syncing continues after that.",
+                    conflict_branch(remote.rev)
+                )));
+            }
+            // That version was reviewed here already, so what is here now is the answer to it.
+            continue;
+        }
+        let (write, clash) = merged.map_or((None, true), |(bytes, clash)| (Some(bytes), clash));
+        changes.push(Change {
+            rel: rel.clone(),
+            before,
+            write: write.filter(|bytes| *bytes != mine),
+            copy: clash.then_some(theirs),
+        });
+    }
+    apply_changes(root, &changes)?;
+
+    let kept: Vec<&str> = changes.iter().filter(|c| c.copy.is_some()).map(|c| c.rel.as_str()).collect();
+    let message = (!kept.is_empty()).then(|| {
+        let place = match (kept.iter().any(|r| r.starts_with("pages/")), kept.iter().any(|r| !r.starts_with("pages/"))) {
+            (true, false) => "that page's Versions",
+            (true, true) => "that page's Versions and .atomic-history/conflicts",
+            _ => ".atomic-history/conflicts",
+        };
+        format!("Changed here and in the Vault: {}. Yours was kept. The Vault's version is in {place}.", kept.join(", "))
+    });
+    write_sync_state(
+        root,
+        &LocalSyncState {
+            project_id: remote.project_id.clone(),
+            synced_rev: remote.rev,
+            last_sync_ms: crate::encoding::now_ms(),
+            files: remote.files.iter().map(|(rel, e)| (rel.clone(), e.sha256.clone())).collect(),
+        },
+    );
+    Ok(Synced::Merged(message))
+}
+
+fn conflict_branch(rev: u64) -> String {
+    format!("vault-conflict-r{rev}")
+}
+
+/// Adds the Vault's artwork as a branch, once. `false` when that branch was already accepted or
+/// dismissed.
+fn review_as_branch(cfg: &VaultConfig, root: &Path, remote: &VaultManifest, artwork: Vec<u8>) -> Result<bool, String> {
+    let id = conflict_branch(remote.rev);
+    let scene = read_scene(root, &artwork)?;
+    let style = match remote.files.get("style.json") {
+        Some(e) => serde_json::from_slice::<StylePack>(&get_blob(cfg, &e.sha256)?).map_err(|e| e.to_string())?,
+        None => crate::pack::editorial_warm(),
+    };
+    let lock = crate::branches::lock(root)?;
+    let existing = crate::branches::load_existing(root, &id)?;
+    if let Some(branch) = existing.filter(|b| b.base_project_id == remote.project_id) {
+        return Ok(branch.status == crate::branches::BranchStatus::Pending);
+    }
+    let by = if remote.updated_by.is_empty() { "Vault" } else { &remote.updated_by };
+    let branch = crate::branches::BranchFile {
         schema_version: 1,
-        id: bid.clone(),
+        id,
         status: crate::branches::BranchStatus::Pending,
-        base_project_id: local_scene.project_id.clone(),
+        base_project_id: remote.project_id.clone(),
         provenance: Some(crate::branches::ActorProvenance {
-            actor: if current_manifest.updated_by.is_empty() {
-                "Vault".into()
-            } else {
-                current_manifest.updated_by.clone()
-            },
+            actor: by.to_owned(),
             ticket: None,
             run_id: None,
-            summary: Some(format!(
-                "Vault conflict from rev {} — review in Branches to accept or dismiss",
-                current_manifest.rev
-            )),
+            summary: Some(format!("Vault conflict from rev {} — review in Branches to accept or dismiss", remote.rev)),
         }),
-        scene: remote_scene,
-        style: remote_style,
+        scene,
+        style,
         taste_conflicts: Vec::new(),
         updated_at_ms: crate::encoding::now_ms(),
     };
-    let _ = crate::branches::save_branch(root, &bf);
-    Ok(false)
+    crate::branches::save_branch_locked(root, &branch, &lock)?;
+    Ok(true)
 }
 
 pub(crate) fn push_project(
@@ -618,12 +944,14 @@ pub(crate) fn push_project(
     if !atomic_path.is_file() {
         return Err("Missing atomic.json".into());
     }
+    let _sync = sync_lock(root);
     let scene_raw = fs::read(&atomic_path).map_err(|e| e.to_string())?;
     let scene: Scene = serde_json::from_slice(&scene_raw).map_err(|e| e.to_string())?;
     let pid = scene.project_id.trim().to_owned();
     if pid.is_empty() {
         return Err("Project has empty projectId".into());
     }
+    check_project_id(&pid)?;
 
     let mut base_rev = read_sync_state(root)
         .filter(|st| st.project_id == pid)
@@ -671,6 +999,7 @@ pub(crate) fn push_project(
                         project_id: pid,
                         synced_rev: rev,
                         last_sync_ms: crate::encoding::now_ms(),
+                        files: files.into_iter().map(|(rel, e)| (rel, e.sha256)).collect(),
                     },
                 );
                 return Ok(rev);
@@ -698,19 +1027,23 @@ pub(crate) fn push_project(
                     v.get("current").cloned().unwrap_or(serde_json::Value::Null),
                 )
                 .map_err(|e| format!("Invalid conflict manifest: {e}"))?;
+                check_manifest(&current, &pid)?;
                 let base_m: Option<VaultManifest> = v
                     .get("base")
                     .filter(|b| !b.is_null())
                     .and_then(|b| serde_json::from_value(b.clone()).ok());
-                let merged = try_reconcile_conflict(cfg, root, &current, base_m.as_ref())?;
-                if merged {
-                    base_rev = current.rev;
-                    continue;
+                match bring_in(cfg, root, &current, base_m.as_ref())? {
+                    Synced::Merged(message) => {
+                        if let Some(message) = message {
+                            note(root, message);
+                        }
+                        base_rev = current.rev;
+                    }
+                    Synced::Review(message) => {
+                        note(root, message);
+                        return Err(format!("Vault conflict saved as branch {}", conflict_branch(current.rev)));
+                    }
                 }
-                return Err(format!(
-                    "Vault conflict saved as branch vault-conflict-r{}",
-                    current.rev
-                ));
             }
             code => {
                 return Err(format!(
@@ -723,70 +1056,24 @@ pub(crate) fn push_project(
     Err("Vault push exceeded retry limit".into())
 }
 
+/// Gets the newest version into `target_root`. The message says when both versions were kept.
 pub(crate) fn pull_project(
     cfg: &VaultConfig,
     project_id: &str,
     target_root: &Path,
-) -> Result<(PathBuf, u64), String> {
+) -> Result<(PathBuf, u64, Option<String>), String> {
     let manifest = get_manifest(cfg, project_id, None)?;
     fs::create_dir_all(target_root).map_err(|e| format!("Create {}: {e}", target_root.display()))?;
 
-    let prev_state = read_sync_state(target_root).filter(|st| st.project_id == project_id);
-    let atomic_dst = target_root.join("atomic.json");
-
-    // If local atomic.json exists and differs from the base revision, run 3-way merge before overwriting!
-    let mut preserve_merged_atomic = false;
-    if atomic_dst.is_file()
-        && let Some(ref st) = prev_state
-        && st.synced_rev < manifest.rev
-    {
-        let base_m = if st.synced_rev > 0 {
-            get_manifest(cfg, project_id, Some(st.synced_rev)).ok()
-        } else {
-            None
-        };
-        if let Some(bm) = base_m.as_ref()
-            && let Some(be) = bm.files.get("atomic.json")
-            && let Ok(local_bytes) = fs::read(&atomic_dst)
-            && sha256_hex(&local_bytes) != be.sha256
-        {
-            // Local file changed since last sync -> reconcile 3-way!
-            let merged = try_reconcile_conflict(cfg, target_root, &manifest, Some(bm))?;
-            if merged {
-                preserve_merged_atomic = true;
-            } else {
-                // Conflict saved to .atomic-branches/vault-conflict-r<rev>.json; keep local untouched.
-                return Ok((atomic_dst, st.synced_rev));
-            }
+    let _sync = sync_lock(target_root);
+    let file = target_root.join("atomic.json");
+    let message = match bring_in(cfg, target_root, &manifest, None)? {
+        Synced::Merged(message) => message,
+        Synced::Review(message) => {
+            let state = read_sync_state(target_root).filter(|st| st.project_id == project_id);
+            return Ok((file, state.map_or(0, |st| st.synced_rev), Some(message)));
         }
-    }
-
-    for (rel, entry) in &manifest.files {
-        if !is_syncable_rel_path(rel) {
-            continue;
-        }
-        if preserve_merged_atomic && rel == "atomic.json" {
-            continue;
-        }
-        let rel_p = Path::new(rel);
-        if rel_p
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-        {
-            continue;
-        }
-        let dst = target_root.join(rel_p);
-        let up_to_date = fs::read(&dst)
-            .map(|b| sha256_hex(&b) == entry.sha256)
-            .unwrap_or(false);
-        if !up_to_date {
-            let bytes = get_blob(cfg, &entry.sha256)?;
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            atomic_write(&dst, &bytes).map_err(|e| e.to_string())?;
-        }
-    }
+    };
 
     if !cfg!(test)
         && manifest.thumb_sha256.len() == 64
@@ -799,16 +1086,7 @@ pub(crate) fn pull_project(
         }
         let _ = atomic_write(&tpath, &tbytes);
     }
-
-    write_sync_state(
-        target_root,
-        &LocalSyncState {
-            project_id: project_id.to_owned(),
-            synced_rev: manifest.rev,
-            last_sync_ms: crate::encoding::now_ms(),
-        },
-    );
-    Ok((atomic_dst, manifest.rev))
+    Ok((file, manifest.rev, message))
 }
 
 /// Returns true only when `root` should auto-sync to the Private Sync Vault on background edits.
@@ -848,15 +1126,50 @@ pub(crate) fn push_project_async(root: PathBuf, provider: Option<String>) {
     if !cfg.auto_sync {
         return;
     }
-    let _ = std::thread::Builder::new()
-        .name("atomic-vault-push".into())
-        .spawn(move || {
-            let _ = push_project(&cfg, &root, provider.as_deref());
-        });
+    queue_push(root, provider, move |root, provider| {
+        let _ = push_project(&cfg, root, provider);
+    });
 }
 
-/// Before opening a local project, check if Vault has a newer revision and pull it seamlessly.
-pub(crate) fn ensure_latest_before_open(atomic_file: &Path) -> Option<String> {
+/// Projects being pushed now. The value is the provider of a save that arrived meanwhile.
+static PUSHING: Mutex<BTreeMap<PathBuf, Option<Option<String>>>> = Mutex::new(BTreeMap::new());
+
+/// Runs one push at a time per project. Saves made during a push share one push after it, which
+/// reads the files again, so the newest save always goes last.
+fn queue_push(root: PathBuf, provider: Option<String>, push: impl Fn(&Path, Option<&str>) + Send + 'static) {
+    let pushing = || PUSHING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    {
+        let mut all = pushing();
+        if let Some(waiting) = all.get_mut(&root) {
+            *waiting = Some(provider);
+            return;
+        }
+        all.insert(root.clone(), None);
+    }
+    let key = root.clone();
+    let spawned = std::thread::Builder::new().name("atomic-vault-push".into()).spawn(move || {
+        let mut provider = provider;
+        loop {
+            // A failed push must not leave this project marked as busy.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| push(&root, provider.as_deref())));
+            let mut all = pushing();
+            match all.get_mut(&root).and_then(Option::take) {
+                Some(next) => provider = next,
+                None => {
+                    all.remove(&root);
+                    break;
+                }
+            }
+        }
+    });
+    if spawned.is_err() {
+        pushing().remove(&key);
+    }
+}
+
+/// After a local project opens, pulls a newer Vault revision in the background. The open window
+/// picks up the new files like any other outside edit. Sends a note when something was pulled.
+pub(crate) fn pull_newer_async(atomic_file: &Path) -> Option<Receiver<String>> {
     if cfg!(test) || crate::recent::is_temp_path(atomic_file) {
         return None;
     }
@@ -864,6 +1177,20 @@ pub(crate) fn ensure_latest_before_open(atomic_file: &Path) -> Option<String> {
     if !cfg.auto_sync {
         return None;
     }
+    Some(pull_newer_with(cfg, atomic_file.to_owned()))
+}
+
+fn pull_newer_with(cfg: VaultConfig, atomic_file: PathBuf) -> Receiver<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().name("atomic-vault-pull".into()).spawn(move || {
+        if let Some(note) = pull_newer(&cfg, &atomic_file) {
+            let _ = tx.send(note);
+        }
+    });
+    rx
+}
+
+fn pull_newer(cfg: &VaultConfig, atomic_file: &Path) -> Option<String> {
     let root = crate::pages::project_root_for(atomic_file)?;
     let raw = fs::read(&root.join("atomic.json")).ok()?;
     let scene: Scene = serde_json::from_slice(&raw).ok()?;
@@ -874,28 +1201,29 @@ pub(crate) fn ensure_latest_before_open(atomic_file: &Path) -> Option<String> {
     let local_rev = read_sync_state(&root)
         .filter(|s| s.project_id == pid)
         .map_or(0, |s| s.synced_rev);
-    let remote = get_manifest(&cfg, pid, None).ok()?;
+    let remote = get_manifest(cfg, pid, None).ok()?;
     if remote.rev > local_rev {
-        if let Ok((_, rev)) = pull_project(&cfg, pid, &root) {
-            return Some(format!("Synced latest rev {rev} from Vault"));
-        }
+        return match pull_project(cfg, pid, &root) {
+            Ok((_, rev, message)) => Some(message.unwrap_or_else(|| format!("Synced latest rev {rev} from Vault"))),
+            Err(err) => Some(format!("The Vault has a newer version that was not synced. {err}")),
+        };
     }
     None
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::scene::Node;
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     struct MockState {
         blobs: BTreeMap<String, Vec<u8>>,
         manifests: BTreeMap<String, Vec<VaultManifest>>,
     }
 
-    fn spawn_mock_vault(token: &str) -> (String, std::thread::JoinHandle<()>) {
+    pub(crate) fn spawn_mock_vault(token: &str) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}");
@@ -1084,6 +1412,122 @@ mod tests {
     }
 
     #[test]
+    fn saves_during_a_push_share_one_later_push() {
+        let root = PathBuf::from(format!("/vault-queue-{}", uuid::Uuid::new_v4()));
+        let (began_tx, began) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        for n in 0..6 {
+            let (began_tx, gate) = (began_tx.clone(), gate.clone());
+            queue_push(root.clone(), Some(format!("save {n}")), move |_, provider| {
+                began_tx.send(provider.unwrap().to_owned()).unwrap();
+                gate.lock().unwrap().recv().unwrap();
+            });
+        }
+        let wait = Duration::from_secs(20);
+        assert_eq!(began.recv_timeout(wait).unwrap(), "save 0");
+        go.send(()).unwrap();
+        // The newest save goes last, and the four between it and the first are not pushed at all.
+        assert_eq!(began.recv_timeout(wait).unwrap(), "save 5");
+        go.send(()).unwrap();
+        drop(began_tx);
+        assert!(began.recv_timeout(wait).is_err());
+    }
+
+    /// Passes requests on to the mock vault, calling `on` with each request line first.
+    pub(crate) fn spawn_proxy(target: &str, on: impl Fn(&str) + Send + 'static) -> String {
+        let target = target.trim_start_matches("http://").to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                let mut buf = [0u8; 8192];
+                let n = client.read(&mut buf).unwrap_or(0);
+                on(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or(""));
+                let mut server = TcpStream::connect(&target).unwrap();
+                server.write_all(&buf[..n]).unwrap();
+                let _ = std::io::copy(&mut server, &mut client);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn opening_never_waits_for_the_vault_and_a_save_meanwhile_is_kept() {
+        let token = "test-vault-secret-token-0123456789abcdef";
+        let (url, _server) = spawn_mock_vault(token);
+        let base = std::env::temp_dir().join(format!("atomic-vault-open-{}", uuid::Uuid::new_v4()));
+        let (here, there) = (base.join("here"), base.join("there"));
+        fs::create_dir_all(&here).unwrap();
+        let cfg = |url: &str| VaultConfig {
+            url: url.into(),
+            token: token.into(),
+            device_name: "Test".into(),
+            library_dir: PathBuf::new(),
+            auto_sync: true,
+        };
+        let file = here.join("atomic.json");
+        let mut scene = Scene::default();
+        scene.project_id = "feedfacefeedfacefeedfacefeedface".into();
+        let save = |root: &Path, scene: &Scene| {
+            fs::write(root.join("atomic.json"), serde_json::to_vec_pretty(scene).unwrap()).unwrap();
+        };
+        save(&here, &scene);
+        push_project(&cfg(&url), &here, None).unwrap();
+        pull_project(&cfg(&url), &scene.project_id, &there).unwrap();
+        let id = scene.add(Node::new("Square", 10.0, 20.0));
+        save(&there, &scene);
+        push_project(&cfg(&url), &there, None).unwrap();
+        let newer = fs::read(there.join("atomic.json")).unwrap();
+
+        // The vault answers only when the test says so. Waiting here would hang until a time-out.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let slow = spawn_proxy(&url, move |_| {
+            let _ = gate.recv();
+        });
+        let note = pull_newer_with(cfg(&slow), file.clone());
+        assert!(note.try_recv().is_err());
+        assert_ne!(fs::read(&file).unwrap(), newer);
+        drop(go);
+        assert!(note.recv_timeout(Duration::from_secs(30)).unwrap().contains("rev 2"));
+        assert_eq!(fs::read(&file).unwrap(), newer);
+
+        // A third revision arrives, and the person saves while it is downloading.
+        scene.nodes[id].x = 300.0;
+        save(&there, &scene);
+        push_project(&cfg(&url), &there, None).unwrap();
+        let wanted = sha_on_disk(&there.join("atomic.json")).unwrap();
+        scene.nodes[id].x = 640.0;
+        let mine = serde_json::to_vec_pretty(&scene).unwrap();
+        let (saved_file, saved) = (file.clone(), mine.clone());
+        let busy = spawn_proxy(&url, move |line| {
+            if line.contains(&wanted) {
+                fs::write(&saved_file, &saved).unwrap();
+            }
+        });
+        assert!(pull_project(&cfg(&busy), &scene.project_id, &here).is_err());
+        assert_eq!(fs::read(&file).unwrap(), mine);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_largest_upload_can_come_back() {
+        let token = "test-vault-secret-token-0123456789abcdef";
+        let (url, _server) = spawn_mock_vault(token);
+        let cfg = VaultConfig {
+            url,
+            token: token.into(),
+            device_name: "Test".into(),
+            library_dir: PathBuf::new(),
+            auto_sync: true,
+        };
+        let bytes = vec![7u8; MAX_UPLOAD_FILE_BYTES as usize];
+        let sha = sha256_hex(&bytes);
+        put_blob(&cfg, &sha, &bytes).unwrap();
+        assert!(get_blob(&cfg, &sha).unwrap() == bytes);
+    }
+
+    #[test]
     fn vault_push_pull_and_three_way_reconcile_merge_disjoint_edits() {
         let token = "test-vault-secret-token-0123456789abcdef";
         let (url, server_handle) = spawn_mock_vault(token);
@@ -1127,7 +1571,7 @@ mod tests {
         assert_eq!(idx.len(), 1);
         assert_eq!(idx[0].project_id, pid);
         assert_eq!(idx[0].rev, 1);
-        let (mac_file, pulled_rev) = pull_project(&cfg_mac, &pid, &mac_dir).unwrap();
+        let (mac_file, pulled_rev, _) = pull_project(&cfg_mac, &pid, &mac_dir).unwrap();
         assert_eq!(pulled_rev, 1);
         assert!(mac_file.is_file());
 
@@ -1154,6 +1598,357 @@ mod tests {
         let _ = http_request(&cfg_pc, "GET", "/v1/shutdown", None, None);
         let _ = server_handle.join();
         let _ = fs::remove_dir_all(root_tmp);
+    }
+
+    const TOKEN: &str = "test-vault-secret-token-0123456789abcdef";
+
+    fn test_cfg(url: &str, library: &Path) -> VaultConfig {
+        VaultConfig {
+            url: url.into(),
+            token: TOKEN.into(),
+            device_name: "Test".into(),
+            library_dir: library.into(),
+            auto_sync: true,
+        }
+    }
+
+    fn put(root: &Path, rel: &str, value: &impl Serialize) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+    }
+
+    fn get<T: serde::de::DeserializeOwned>(root: &Path, rel: &str) -> T {
+        serde_json::from_slice(&fs::read(root.join(rel)).unwrap()).unwrap()
+    }
+
+    fn files_in(dir: PathBuf) -> Vec<PathBuf> {
+        fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect()
+    }
+
+    /// Two folders synced at revision 1: artwork, style, one extra page, a board and a flow.
+    struct Pair {
+        base: PathBuf,
+        here: PathBuf,
+        there: PathBuf,
+        cfg: VaultConfig,
+        id: String,
+        layer: crate::scene::Id,
+    }
+
+    impl Pair {
+        fn new() -> Self {
+            let (url, _server) = spawn_mock_vault(TOKEN);
+            let base = std::env::temp_dir().join(format!("atomic-vault-pair-{}", uuid::Uuid::new_v4()));
+            let (here, there) = (base.join("here"), base.join("there"));
+            let cfg = test_cfg(&url, &base);
+            let mut scene = Scene::default();
+            let layer = scene.add(Node::new("Square", 10., 20.));
+            put(&there, "atomic.json", &scene);
+            put(&there, "pages/about.json", &scene);
+            put(&there, "style.json", &crate::pack::editorial_warm());
+            let mut pages = crate::pages::PageManifest::default();
+            pages.pages.push(page("about"));
+            put(&there, "pages.json", &pages);
+            let mut board = crate::moodboard::Board { version: 1, ..Default::default() };
+            board.add_sticky(0., 0., crate::moodboard::STICKY_COLORS[0]);
+            put(&there, "board.json", &board);
+            put(&there, "flow.json", &crate::journey::JourneyGraph::default());
+            fs::write(there.join("notes.txt"), "one").unwrap();
+            push_project(&cfg, &there, None).unwrap();
+            pull_project(&cfg, &scene.project_id, &here).unwrap();
+            assert_eq!(sha_on_disk(&here.join("board.json")), sha_on_disk(&there.join("board.json")));
+            Pair { base, here, there, cfg, id: scene.project_id.clone(), layer }
+        }
+
+        fn change<T: Serialize + serde::de::DeserializeOwned>(root: &Path, rel: &str, change: impl FnOnce(&mut T)) {
+            let mut value: T = get(root, rel);
+            change(&mut value);
+            put(root, rel, &value);
+        }
+
+        fn pull(&self) -> String {
+            pull_project(&self.cfg, &self.id, &self.here).unwrap().2.unwrap_or_default()
+        }
+    }
+
+    impl Drop for Pair {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    fn page(id: &str) -> crate::pages::PageMeta {
+        crate::pages::PageMeta {
+            id: id.into(),
+            name: id.into(),
+            kind: crate::pages::PageKind::Canvas,
+            file: format!("pages/{id}.json"),
+            group: None,
+        }
+    }
+
+    type Pack = StylePack;
+    type Pages = crate::pages::PageManifest;
+    type Mood = crate::moodboard::Board;
+    type Flow = crate::journey::JourneyGraph;
+
+    /// `push` true: the changes meet when this side pushes. False: when it pulls.
+    fn both_sides_meet(push: bool) {
+        let p = Pair::new();
+        let color = crate::moodboard::STICKY_COLORS[1];
+        Pair::change::<Scene>(&p.there, "pages/about.json", |s| {
+            s.add(Node::new("Circle", 90., 0.));
+        });
+        Pair::change::<Pack>(&p.there, "style.json", |s| s.palette.accent = "#123456".into());
+        Pair::change::<Pages>(&p.there, "pages.json", |m| m.pages.push(page("theirs")));
+        put(&p.there, "pages/theirs.json", &get::<Scene>(&p.there, "atomic.json"));
+        Pair::change::<Mood>(&p.there, "board.json", |b| drop(b.add_sticky(300., 0., color)));
+        Pair::change::<Flow>(&p.there, "flow.json", |f| f.title = "Theirs".into());
+        push_project(&p.cfg, &p.there, None).unwrap();
+
+        Pair::change::<Pack>(&p.here, "style.json", |s| s.palette.ink = "#654321".into());
+        Pair::change::<Pages>(&p.here, "pages.json", |m| {
+            m.pages.push(page("ours"));
+            m.active = "ours".into();
+        });
+        put(&p.here, "pages/ours.json", &get::<Scene>(&p.here, "atomic.json"));
+        Pair::change::<Mood>(&p.here, "board.json", |b| drop(b.add_sticky(600., 0., color)));
+        let flow_node = crate::journey::FlowNode {
+            id: "ours".into(), kind: crate::journey::FlowNodeKind::Note, title: "Ours".into(), subtitle: None,
+            frame_uid: None, route: None, x: 0., y: 0., captures: Default::default(),
+        };
+        Pair::change::<Flow>(&p.here, "flow.json", |f| f.nodes.push(flow_node));
+        Pair::change::<Scene>(&p.here, "pages/about.json", |s| s.nodes[p.layer].x = 77.);
+        fs::remove_file(p.here.join("notes.txt")).unwrap();
+
+        let message = if push {
+            assert_eq!(push_project(&p.cfg, &p.here, None).unwrap(), 3);
+            take_note(&p.here).unwrap_or_default()
+        } else {
+            p.pull()
+        };
+        assert_eq!(message, "");
+        let style: Pack = get(&p.here, "style.json");
+        assert_eq!((style.palette.accent.as_str(), style.palette.ink.as_str()), ("#123456", "#654321"));
+        let pages: Pages = get(&p.here, "pages.json");
+        assert!(pages.find("theirs").is_some() && pages.find("ours").is_some() && pages.active == "ours");
+        assert!(p.here.join("pages/theirs.json").is_file());
+        assert_eq!(get::<Mood>(&p.here, "board.json").stickies.len(), 3);
+        let flow: Flow = get(&p.here, "flow.json");
+        assert_eq!((flow.title.as_str(), flow.nodes.len()), ("Theirs", 1));
+        // Both sides changed the layer list or a layer of this page, in ways that fit together.
+        let about: Scene = get(&p.here, "pages/about.json");
+        assert_eq!((about.order.len(), about.nodes[p.layer].x), (2, 77.));
+        assert!(!p.here.join("notes.txt").exists(), "a file removed here stays removed");
+        assert!(files_in(p.here.join(".atomic-history/conflicts")).is_empty());
+    }
+
+    #[test]
+    fn a_pull_merges_every_file_changed_on_both_sides() {
+        both_sides_meet(false);
+    }
+
+    #[test]
+    fn a_push_that_meets_newer_work_merges_every_file() {
+        both_sides_meet(true);
+    }
+
+    #[test]
+    fn what_cannot_merge_is_kept_in_both_versions() {
+        let p = Pair::new();
+        Pair::change::<Pack>(&p.there, "style.json", |s| s.palette.accent = "#111111".into());
+        Pair::change::<Scene>(&p.there, "pages/about.json", |s| s.nodes[p.layer].x = 1.);
+        fs::write(p.there.join("notes.txt"), "theirs").unwrap();
+        push_project(&p.cfg, &p.there, None).unwrap();
+        Pair::change::<Pack>(&p.here, "style.json", |s| s.palette.accent = "#222222".into());
+        Pair::change::<Scene>(&p.here, "pages/about.json", |s| s.nodes[p.layer].x = 2.);
+        fs::write(p.here.join("notes.txt"), "ours").unwrap();
+        let ours: Vec<_> = ["pages/about.json", "notes.txt"].map(|f| fs::read(p.here.join(f)).unwrap()).into();
+
+        let note = p.pull();
+        assert_eq!(get::<Pack>(&p.here, "style.json").palette.accent, "#222222");
+        assert_eq!(ours, ["pages/about.json", "notes.txt"].map(|f| fs::read(p.here.join(f)).unwrap()));
+        let mut kept: Vec<_> = files_in(p.here.join(".atomic-history/conflicts")).iter().map(|f| fs::read(f).unwrap()).collect();
+        kept.sort();
+        let mut want = ["style.json", "notes.txt"].map(|f| fs::read(p.there.join(f)).unwrap());
+        want.sort();
+        assert_eq!(kept, want);
+        let versions = crate::history::list(&p.here.join("pages/about.json"));
+        assert_eq!(fs::read(&versions[0]).unwrap(), fs::read(p.there.join("pages/about.json")).unwrap());
+        assert!(note.contains("style.json") && note.contains("notes.txt") && note.contains("Versions"), "{note}");
+
+        // That was the answer to it: the next sync neither asks again nor adds copies.
+        assert_eq!((p.pull().as_str(), files_in(p.here.join(".atomic-history/conflicts")).len()), ("", 2));
+        assert_eq!(push_project(&p.cfg, &p.here, None).unwrap(), 3);
+    }
+
+    #[test]
+    fn without_the_last_synced_version_nothing_here_is_replaced() {
+        // No sync record at all, one from an older Atomic whose revision is gone, and a Vault
+        // that was started over.
+        for case in 0..3 {
+            let p = Pair::new();
+            let mut state = read_sync_state(&p.here).unwrap();
+            Pair::change::<Scene>(&p.there, "atomic.json", |s| s.nodes[p.layer].x = 500.);
+            Pair::change::<Pack>(&p.there, "style.json", |s| s.palette.accent = "#111111".into());
+            push_project(&p.cfg, &p.there, None).unwrap();
+            match case {
+                0 => fs::remove_file(p.here.join(SYNC_STATE_REL)).unwrap(),
+                1 => {
+                    // Revision 1 becomes unknown: the record says 0 < rev < 2 but holds no files.
+                    state.files.clear();
+                    write_sync_state(&p.here, &state);
+                }
+                _ => {
+                    state.synced_rev = 40;
+                    write_sync_state(&p.here, &state);
+                }
+            }
+            let cfg = if case == 1 {
+                let url = spawn_gone(&p.cfg.url, "?rev=1");
+                test_cfg(&url, &p.base)
+            } else {
+                p.cfg.clone()
+            };
+            Pair::change::<Scene>(&p.here, "atomic.json", |s| s.nodes[p.layer].y = 300.);
+            let before = ["atomic.json", "style.json"].map(|f| fs::read(p.here.join(f)).unwrap());
+            let (_, rev, message) = pull_project(&cfg, &p.id, &p.here).unwrap();
+            assert_ne!(rev, 2, "case {case}");
+            assert_eq!(before, ["atomic.json", "style.json"].map(|f| fs::read(p.here.join(f)).unwrap()), "case {case}");
+            assert!(message.unwrap().contains("vault-conflict-r2"), "case {case}");
+            let mut branch = crate::branches::load_branch(&p.here, "vault-conflict-r2").unwrap();
+            assert_eq!(branch.scene.nodes[p.layer].x, 500.);
+
+            // Work on the branch survives another sync, and an answer to it lets syncing go on.
+            branch.scene.nodes[p.layer].x = 501.;
+            crate::branches::save_branch(&p.here, &branch).unwrap();
+            assert!(push_project(&cfg, &p.here, None).is_err());
+            assert!(take_note_for(&p.here.join("pages/about.json")).unwrap().contains("vault-conflict-r2"));
+            assert_eq!(crate::branches::load_branch(&p.here, "vault-conflict-r2").unwrap().scene.nodes[p.layer].x, 501.);
+            branch.status = crate::branches::BranchStatus::Dismissed;
+            crate::branches::save_branch(&p.here, &branch).unwrap();
+            assert_eq!(push_project(&cfg, &p.here, None).unwrap(), 3, "case {case}");
+            assert_eq!(before[0], fs::read(p.here.join("atomic.json")).unwrap());
+        }
+    }
+
+    /// The mock vault, but requests with `needle` in them find nothing.
+    fn spawn_gone(target: &str, needle: &'static str) -> String {
+        let target = target.trim_start_matches("http://").to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut client in listener.incoming().flatten() {
+                let target = target.clone();
+                std::thread::spawn(move || {
+                    let mut buf = vec![0u8; 65536];
+                    let n = client.read(&mut buf).unwrap_or(0);
+                    if String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or("").contains(needle) {
+                        let _ = client.write_all(b"HTTP/1.1 404 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                        return;
+                    }
+                    let mut server = TcpStream::connect(&target).unwrap();
+                    server.write_all(&buf[..n]).unwrap();
+                    let (mut up, mut from) = (server.try_clone().unwrap(), client.try_clone().unwrap());
+                    std::thread::spawn(move || std::io::copy(&mut from, &mut up));
+                    let _ = std::io::copy(&mut server, &mut client);
+                    let _ = client.shutdown(std::net::Shutdown::Both);
+                });
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_sync_waits_for_the_save_lock_and_leaves_other_or_damaged_projects_alone() {
+        let p = Pair::new();
+        Pair::change::<Scene>(&p.there, "atomic.json", |s| s.nodes[p.layer].x = 500.);
+        fs::write(p.there.join("new.txt"), "new").unwrap();
+        push_project(&p.cfg, &p.there, None).unwrap();
+        let before = fs::read(p.here.join("atomic.json")).unwrap();
+        let lock = crate::pack::SaveLock::acquire(&p.here.join(".atomic-history"), "busy").unwrap();
+        assert!(pull_project(&p.cfg, &p.id, &p.here).is_err());
+        assert!(fs::read(p.here.join("atomic.json")).unwrap() == before && !p.here.join("new.txt").exists());
+        drop(lock);
+        pull_project(&p.cfg, &p.id, &p.here).unwrap();
+        assert_eq!(get::<Scene>(&p.here, "atomic.json").nodes[p.layer].x, 500.);
+
+        let other = p.base.join("other");
+        put(&other, "atomic.json", &Scene::default());
+        let damaged = p.base.join("damaged");
+        fs::create_dir_all(&damaged).unwrap();
+        fs::write(damaged.join("atomic.json"), b"{bad").unwrap();
+        for root in [other, damaged] {
+            let before = fs::read(root.join("atomic.json")).unwrap();
+            assert!(pull_project(&p.cfg, &p.id, &root).is_err());
+            assert_eq!(fs::read(root.join("atomic.json")).unwrap(), before);
+            assert!(!root.join("style.json").exists());
+        }
+
+        // A version from the Vault that can't be opened never lands.
+        fs::write(p.there.join("pages/about.json"), b"{bad").unwrap();
+        push_project(&p.cfg, &p.there, None).unwrap();
+        let before = fs::read(p.here.join("pages/about.json")).unwrap();
+        assert!(pull_project(&p.cfg, &p.id, &p.here).unwrap_err().contains("pages/about.json"));
+        assert_eq!(fs::read(p.here.join("pages/about.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn nothing_from_the_vault_lands_outside_the_library() {
+        let summary = |id: &str, name: &str| VaultProjectSummary { project_id: id.into(), name: name.into(), ..Default::default() };
+        let library = std::env::temp_dir().join(format!("atomic-vault-names-{}", uuid::Uuid::new_v4()));
+        let cfg = test_cfg("http://127.0.0.1:9", &library);
+        for (id, name) in [("../../escape", "..."), ("../../escape", "Ω"), ("/etc", ""), ("a", "..\\.."), ("a", ". ."), ("a", "CON"), ("a", "nul.txt")] {
+            let dir = local_target_dir_for(&cfg, &summary(id, name));
+            assert_eq!(dir.parent(), Some(library.as_path()), "{id} {name}");
+            let folder = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(is_plain_rel_path(&folder, true), "{folder}");
+        }
+        // The name is taken by another project.
+        put(&library.join("Poster"), "atomic.json", &Scene::default());
+        let dir = local_target_dir_for(&cfg, &summary("../../x", "Poster"));
+        assert_eq!(dir.parent(), Some(library.as_path()));
+
+        for id in ["../x", "a/b", "a?rev=1", "a b", "", "a#b"] {
+            let target = library.join("target");
+            assert!(pull_project(&cfg, id, &target).unwrap_err().contains("id"), "{id}");
+            assert!(!target.exists());
+        }
+
+        let entry = VaultFileEntry { sha256: "a".repeat(64), size: 1 };
+        let manifest = |id: &str, rel: &str, entry: &VaultFileEntry| VaultManifest {
+            project_id: id.into(), name: "A".into(), rev: 1, updated_at_ms: 0, updated_by: String::new(), provider: String::new(),
+            page_count: 1, thumb_sha256: String::new(), files: [(rel.to_owned(), entry.clone())].into(),
+        };
+        assert!(check_manifest(&manifest("a", "pages/a b.json", &entry), "a").is_ok());
+        assert!(check_manifest(&manifest("b", "atomic.json", &entry), "a").is_err());
+        let bad = VaultFileEntry { sha256: "../index".into(), size: 1 };
+        assert!(check_manifest(&manifest("a", "atomic.json", &bad), "a").is_err());
+        for rel in ["../a", "/a", "a/../../b", "a\\b", "a//b", "", "a/./b", "a\nb"] {
+            assert!(check_manifest(&manifest("a", rel, &entry), "a").is_err(), "{rel:?}");
+        }
+        for rel in ["C:a", "a/nul", "a/COM1.txt", "a. ", "a./b"] {
+            assert!(!is_plain_rel_path(rel, true), "{rel:?}");
+        }
+        for rel in [".Git/hooks/x", "a/.git/config", ".Atomic-History/x.json"] {
+            assert!(!is_syncable_rel_path(rel), "{rel}");
+        }
+        let _ = fs::remove_dir_all(library);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pull_does_not_write_through_links() {
+        let p = Pair::new();
+        let outside = p.base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(p.there.join("assets")).unwrap();
+        fs::write(p.there.join("assets/a.txt"), "a").unwrap();
+        push_project(&p.cfg, &p.there, None).unwrap();
+        std::os::unix::fs::symlink(&outside, p.here.join("assets")).unwrap();
+        assert!(pull_project(&p.cfg, &p.id, &p.here).is_err());
+        assert!(files_in(outside).is_empty());
     }
 
     #[test]

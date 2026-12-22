@@ -52,3 +52,39 @@ jobs:
           $req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' + "`n" + '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' + "`n"
           $out = $req | & .\target\release\atomic.exe --mcp
           if ($out -notmatch '"atomic_source_import"') { throw "MCP smoke test failed: $out" }
+
+  linux-packages:
+    name: Linux packages (testing)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: target/linux
+          key: linux-packages-${{ hashFiles('Cargo.lock', 'tools/linux/Dockerfile') }}
+
+      - name: Run unit tests and build the AppImage and .tar.gz
+        run: ATOMIC_TEST=1 tools/linux/package.sh out/linux
+
+      - name: Smoke test stdio MCP server from both downloads
+        working-directory: out/linux
+        run: |
+          sha256sum -c SHA256SUMS
+          tar xzf atomic-*.tar.gz
+          for app in ./atomic-*-gnu/atomic "./$(ls atomic-*.AppImage) --appimage-extract-and-run"; do
+            printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
+              | $app --mcp | grep -q '"atomic_source_import"'
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atomic-linux-testing
+          path: |
+            out/linux/*.AppImage
+            out/linux/*.tar.gz
+            out/linux/SHA256SUMS

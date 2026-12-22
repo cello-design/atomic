@@ -648,7 +648,7 @@ mod tests {
         rt.state.editor.page.ffmpeg = editor::FfmpegCheck::known(true);
         rt.invalidate();
         rt.frame(0.016);
-        assert!(has(rt, crate::output::FFMPEG_INSTALL));
+        assert!(has(rt, crate::output::ffmpeg_install()));
         assert!(!node(rt, "export-file").focusable);
         press(rt, "export-file");
         assert!(rt.state.editor.job.is_none(), "nothing starts without FFmpeg");

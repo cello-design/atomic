@@ -26,6 +26,8 @@ pub(in crate::view) struct Refresh {
     pending: Option<Mutex<mpsc::Receiver<Apply>>>,
     /// Damaged or foreign files already read once, so polling doesn't read them forever.
     rejected: Option<(PathBuf, Stamp)>,
+    /// The open page's versions and exports are not listed yet.
+    history_due: bool,
 }
 
 impl Refresh {
@@ -74,6 +76,19 @@ impl Refresh {
     }
 }
 
+/// Lists the page's versions and exports on the worker at the next poll.
+pub(super) fn list_history_soon(s: &mut State) {
+    s.refresh.history_due = true;
+    s.editor.next_disk_check = 0.;
+}
+
+/// Lists them right away, for a tab that shows them.
+pub(in crate::view) fn list_history_now(s: &mut State) {
+    if std::mem::take(&mut s.refresh.history_due) {
+        workspace::Metadata::read(&s.editor.file).fill(&mut s.editor);
+    }
+}
+
 pub(super) fn collect(s: &mut State) -> bool {
     let Some(rx) = s.refresh.pending.as_mut() else {
         return false;
@@ -110,7 +125,8 @@ pub(in crate::view) fn request(s: &mut State) {
     let branches = workspace::branches_stamp(&root);
     let scan = branches != e.branches_stamp;
     let board = board::refresh_request(e);
-    if !art && !scan && board.is_none() {
+    let history = s.refresh.history_due;
+    if !art && !scan && !history && board.is_none() {
         return;
     }
     let tab = s.tab_id;
@@ -120,11 +136,18 @@ pub(in crate::view) fn request(s: &mut State) {
         let snapshot = if art { read(&path, initial) } else { Err(Skip::Busy) };
         let summaries = scan.then(|| crate::branches::list_branches(&root));
         let board = board.map(|r| r.read());
+        let listed = history.then(|| workspace::Metadata::read(&path));
         Box::new(move |s| {
             if s.tab_id != tab || s.editor.file != path {
                 return false;
             }
             let mut changed = false;
+            if let Some(listed) = listed
+                && std::mem::take(&mut s.refresh.history_due)
+            {
+                listed.fill(&mut s.editor);
+                changed |= s.editor.tab != workspace::Tab::Design;
+            }
             match snapshot {
                 Ok(next)
                     if Arc::ptr_eq(&token, &s.editor.baseline.identity)
@@ -166,7 +189,7 @@ pub(super) struct Snapshot {
 }
 
 pub(super) fn read(path: &Path, initial: bool) -> Result<Snapshot, Skip> {
-    let history = history_dir(path);
+    let history = crate::history::dir(path);
     // Do not create a lock file just to open an unchanged project. If a writer
     // creates the lock during this first read, discard the pair and retry.
     let unlocked =

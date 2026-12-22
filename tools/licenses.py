@@ -2,7 +2,7 @@
 """Write one license file for the downloads: python3 tools/licenses.py LICENSES.txt
 
 Covers Atomic, the adapted works, the bundled fonts and every Rust library in the
-macOS and Windows builds. Needs the libraries fetched already (cargo fetch).
+macOS, Windows and Linux builds. Needs the libraries fetched already (cargo fetch).
 Set CARGO to use another cargo command."""
 import json
 import os
@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-TARGETS = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"]
+TARGETS = ["aarch64-apple-darwin", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 NAMES = ("license", "licence", "copying", "notice", "unlicense")
 
 

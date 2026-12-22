@@ -11,10 +11,14 @@ use crate::headless::Picker as _;
 use super::*;
 use crate::scene::{Id, Node, Scene};
 pub(crate) use controls::{capture, release};
-pub(in crate::view) use inspector::{ProtoSlide, stop_prototype};
+pub(in crate::view) use horizon::{audition_finish, toggle_light, toggle_rehearsal};
+pub(in crate::view) use inspector::{ImageTake, ProtoSlide, poll_image_take, stop_prototype};
 use rune::{BlendMode, Drag, Phase, TextEdit};
 use std::{fs, time::Duration};
 const BLUE: u32 = 0x63b6ff;
+/// Undo keeps at most this many steps and about this much memory in each tab.
+const UNDO_STEPS: usize = 100;
+const UNDO_BYTES: usize = 256 * 1024 * 1024;
 pub(super) enum Change {
     Canvas(Scene, Vec<Id>),
     Tokens(Box<StylePack>),
@@ -212,6 +216,8 @@ pub struct Editor {
     pub(crate) sel: Option<Id>,
     pub(super) undo: Vec<Change>,
     pub(super) redo: Vec<Change>,
+    /// Estimated size of each `undo` entry, filled in by `remember`.
+    undo_bytes: Vec<usize>,
     pub(super) pan: [f32; 2],
     pub(super) z: f32,
     pub(super) cam: Camera,
@@ -222,7 +228,6 @@ pub struct Editor {
     pub(super) specimens: bool,
     pub(super) category: usize,
     pub(super) library: Option<usize>,
-    pub(super) publication: publish::Publication,
     pub(crate) sequence: Option<sequence::Preview>,
     pub(super) hex: TextEdit,
     pub(super) mode_name: TextEdit,
@@ -271,6 +276,8 @@ pub struct Editor {
     pub(super) branches_stamp: (u64, u128),
     /// Cached native `JourneyGraph` flow state & async downscaled capture thumbnails (Wave 10A).
     pub(super) flow_cache: Option<crate::journey::JourneyGraph>,
+    /// `flow.json` as last read or written here, so a save can tell what others changed since.
+    pub(super) flow_base: Option<crate::journey::JourneyGraph>,
     pub(super) flow_rev: u64,
     pub(super) flow_selected: Option<String>,
     pub(super) flow_dark: bool,
@@ -1211,11 +1218,22 @@ impl Editor {
         self.select_target(Some(controls::Target::Layer(id)), true);
     }
     pub(super) fn remember(&mut self, edit: Change) {
+        self.undo_bytes.truncate(self.undo.len());
         self.undo.push(edit);
-        if self.undo.len() > 100 {
-            self.undo.remove(0);
-        }
+        self.undo_bytes.extend(self.undo[self.undo_bytes.len()..].iter().map(change_bytes));
+        self.trim_undo(UNDO_BYTES);
         self.redo.clear();
+    }
+    /// Drops the oldest steps over either limit. The newest step always stays.
+    fn trim_undo(&mut self, limit: usize) {
+        let mut total: usize = self.undo_bytes.iter().sum();
+        let mut drop = 0;
+        while drop + 1 < self.undo.len() && (total > limit || self.undo.len() - drop > UNDO_STEPS) {
+            total -= self.undo_bytes[drop];
+            drop += 1;
+        }
+        self.undo.drain(..drop);
+        self.undo_bytes.drain(..drop);
     }
     pub(super) fn record(&mut self, old: Scene) {
         let ids = self
@@ -1940,14 +1958,16 @@ pub fn open(s: &mut State, path: PathBuf) -> Result<(), String> {
     e.scene.root = crate::pages::project_root_for(&path).or_else(|| path.parent().map(std::path::Path::to_path_buf));
     e.reset();
     e.collapse_nested_layers_default();
-    project::load_pages(&mut e);
+    let pages = project::load_pages(&mut e);
     workspace::load(&mut e);
-    publish::load(&mut e);
     navigation::Notebook::load(&mut e);
     comments::load(&mut e);
     s.editor = e;
     s.status.clear();
     super::agent::recover(s);
+    if pages.is_err() {
+        report(s, pages.map(|_| String::new()));
+    }
     Ok(())
 }
 pub(super) fn report(s: &mut State, result: Result<String, String>) {
@@ -1965,23 +1985,27 @@ pub(super) fn report(s: &mut State, result: Result<String, String>) {
 }
 pub fn save(s: &mut State) {
     if !s.editor.file.is_absolute() {
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("Choose a folder to save this project")
-            .select_folder()
-        else {
-            return;
-        };
-        s.editor.file = dir.join("atomic.json");
-        s.doc.path = dir.join("style.json");
-        s.editor.scene.root = Some(dir);
+        let dialog = rfd::FileDialog::new().set_title("Choose a folder to save this project");
+        crate::headless::ask(s, dialog, |d| d.select_folder(), |s, dir| {
+            s.editor.file = dir.join("atomic.json");
+            s.doc.path = dir.join("style.json");
+            s.editor.scene.root = Some(dir);
+            save_in_place(s);
+        });
+        return;
     }
+    save_in_place(s);
+}
+fn save_in_place(s: &mut State) {
     let result = project::save(s);
     report(s, result);
     navigation::remember_project(s)
 }
 pub(super) fn choose(s:&mut State,new:bool) {
-    let Some(dir) = rfd::FileDialog::new().set_title(if new {"Choose an empty folder for the new project"} else {"Open an Atomic project folder"}).select_folder() else {return};
-    if let Err(err)=navigation::open_path(s,dir.join("atomic.json"),new) {report(s,Err(err));}
+    let dialog = rfd::FileDialog::new().set_title(if new {"Choose an empty folder for the new project"} else {"Open an Atomic project folder"});
+    crate::headless::ask(s, dialog, |d| d.select_folder(), move |s, dir| {
+        if let Err(err)=navigation::open_path(s,dir.join("atomic.json"),new) {report(s,Err(err));}
+    });
 }
 pub(crate) fn apply_wgsl(s: &mut State, path: &std::path::Path) -> Result<String, String> {
     let e = &mut s.editor;
@@ -2012,13 +2036,12 @@ pub(crate) fn apply_wgsl(s: &mut State, path: &std::path::Path) -> Result<String
     ))
 }
 pub(super) fn import_wgsl(s: &mut State) {
-    if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Atomic shader", &["wgsl"])
-        .select_file()
-    {
+    let dialog = rfd::FileDialog::new()
+        .add_filter("Atomic shader", &["wgsl"]);
+    crate::headless::ask(s, dialog, |d| d.select_file(), move |s, path| {
         let result = apply_wgsl(s, &path);
         report(s, result)
-    }
+    });
 }
 pub(super) fn refresh_wgsl_presets(s: &mut State) {
     if let Some(root) = s.editor.scene.root.as_deref() {
@@ -2085,13 +2108,13 @@ pub(super) fn save_wgsl_preset(s: &mut State) {
     }
 }
 pub(super) fn import(s: &mut State) {
-    if let Some(p) = rfd::FileDialog::new()
-        .add_filter("SVG", &["svg"])
-        .select_file()
-    {
+    let dialog = rfd::FileDialog::new()
+        .add_filter("SVG", &["svg"]);
+    crate::headless::ask(s, dialog, |d| d.select_file(), move |s, p| {
         let old = s.editor.scene.clone();
-        let result = fs::read_to_string(p)
+        let result = crate::encoding::read_limited(&p, 8 * 1024 * 1024)
             .map_err(|e| e.to_string())
+            .and_then(|raw| String::from_utf8(raw).map_err(|e| e.to_string()))
             .and_then(|src| s.editor.scene.import(&src))
             .map(|id| {
                 s.editor.record(old);
@@ -2105,7 +2128,7 @@ pub(super) fn import(s: &mut State) {
                 "Imported SVG".into()
             });
         report(s, result)
-    }
+    });
 }
 pub fn export(s: &mut State) {
     workspace::switch(s, workspace::Tab::Exports)
@@ -2151,15 +2174,16 @@ pub(super) fn output_file(s: &mut State, ext: &'static str) {
         .filter(|c| c.is_alphanumeric() || " _-".contains(*c))
         .take(64)
         .collect();
-    let Some(mut path) = rfd::FileDialog::new()
+    let dialog = rfd::FileDialog::new()
         .set_title("Export artwork")
         .set_directory(e.file.parent().unwrap())
         .set_file_name(format!("{name}.{file_ext}"))
-        .add_filter(file_ext, &[file_ext])
-        .select_output()
-    else {
-        return;
-    };
+        .add_filter(file_ext, &[file_ext]);
+    let pack = s.doc.pack.clone();
+    let clear = e.clear;
+    let scale = if e.double { 2. } else { 1. };
+    let root_dir = e.file.parent().map(PathBuf::from);
+    crate::headless::ask(s, dialog, |d| d.select_output(), move |s, mut path| {
     if !path
         .extension()
         .is_some_and(|x| x.eq_ignore_ascii_case(file_ext))
@@ -2184,10 +2208,6 @@ pub(super) fn output_file(s: &mut State, ext: &'static str) {
         report(s, Err("Choose a file outside Atomic’s project data".into()));
         return;
     }
-    let pack = s.doc.pack.clone();
-    let clear = e.clear;
-    let scale = if e.double { 2. } else { 1. };
-    let root_dir = e.file.parent().map(PathBuf::from);
     workspace::start_export(s, ext, move || {
         if ext == "deck_html" {
             let receipt = crate::deck_export::write_deck_bundle(&scene, &pack, &path, true)?;
@@ -2211,6 +2231,7 @@ pub(super) fn output_file(s: &mut State, ext: &'static str) {
         }
         let msg = format!("Exported {}", path.display());
         Ok((path, msg))
+    });
     });
 }
 /// Whether FFmpeg is there for a movie export: asked in the background each time the movie
@@ -2318,11 +2339,11 @@ fn movie_background(ext: &str, clear: bool, framed: bool) -> El {
 }
 fn ffmpeg_note() -> El {
     let line=|v:&str|label(v,12.,450.,DIM).wrap();
-    col().key("ffmpeg-missing").role("status").label(format!("Video export needs FFmpeg. To install it, run {}",crate::output::FFMPEG_INSTALL))
+    col().key("ffmpeg-missing").role("status").label(format!("Video export needs FFmpeg. To install it, run {}",crate::output::ffmpeg_install()))
         .w_full().px(10.).py(10.).gap(7.).radius(8.).fill(c(RAISED)).border(1.,c(chrome::WARN).alpha(0.55))
         .child(label("Video export needs FFmpeg",12.5,620.,INK).wrap())
         .child(line("Atomic can’t find this free tool on your computer. To install it, run this in a terminal:"))
-        .child(mono(crate::output::FFMPEG_INSTALL,10.5,INK).wrap())
+        .child(mono(crate::output::ffmpeg_install(),10.5,INK).wrap())
         .child(line("Then restart Atomic."))
 }
 pub(super) fn export_format(e:&Editor)->(&'static str,&'static str){
@@ -2682,7 +2703,77 @@ fn paint_canvas_at(
     }
     let masks = scene.active_masks_map();
     let ancestors = scene.ancestor_index();
-    for &id in &scene.order {
+    if !e.mono {
+        crate::finish::prepare(scene.order.iter().filter(|&&id| !ancestors.ancestor_hidden(id)).map(|&id| &scene.nodes[id]).filter(|n| {
+            !n.hidden && cull.is_none_or(|[min_x, min_y, max_x, max_y]| {
+                let b = n.bounds();
+                ox + b.x0 as f32 * z <= max_x && oy + b.y0 as f32 * z <= max_y
+                    && ox + b.x1 as f32 * z >= min_x && oy + b.y1 as f32 * z >= min_y
+            })
+        }));
+    }
+    let paint = |stage: El, ids: &[Id]| paint_layers(s, stage, scene, ids, [ox, oy], z, cull, titles, pack, &master_of, &masks, &ancestors);
+    if !titles {
+        return paint(stage, &scene.order);
+    }
+    // Layers paint in runs, in order. Moving one layer builds only its own run again.
+    let pack_hash = workspace::hash_with(|h| workspace::hash_pack(pack, h));
+    for (i, ids) in scene.order.chunks(LAYER_RUN).enumerate() {
+        let version = workspace::hash_with(|h| {
+            use std::hash::Hash;
+            (pack_hash, z.to_bits(), e.mono, ox.to_bits(), oy.to_bits()).hash(h);
+            cull.map(|b| b.map(f32::to_bits)).hash(h);
+            (&scene.root, &e.file).hash(h);
+            for &id in ids {
+                let n = &scene.nodes[id];
+                id.hash(h);
+                workspace::hash_node(n, h);
+                (e.sel == Some(id), ancestors.ancestor_hidden(id)).hash(h);
+                for pid in ancestors.clips(id) {
+                    workspace::hash_node(&scene.nodes[pid], h);
+                }
+                if let Some(mask) = masks.get(&id).and_then(|&mid| scene.nodes.get(mid)) {
+                    workspace::hash_node(mask, h);
+                }
+                n.parent.and_then(|pid| e.scene.nodes.get(pid)).is_some_and(Node::is_section).hash(h);
+                n.instance.as_ref().is_some_and(|inst| master_of.get(inst.component_id.as_str()) == Some(&id)).hash(h);
+                // An empty frame's shadow follows the outline of everything inside it.
+                if n.is_frame() && canvas_drops(n).next().is_some() {
+                    workspace::hash_scene(scene, h);
+                }
+            }
+        });
+        stage = stage.child(rune::memo(format!("stage-layers-{}-{i}", s.tab_id), version, || paint(el().absolute(0., 0.), ids)));
+    }
+    stage
+}
+
+/// How many layers in a row share one cached piece of the canvas.
+const LAYER_RUN: usize = 32;
+#[cfg(test)]
+thread_local! {
+    static LAYERS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Paints `ids`, a run of `scene.order`, onto `stage`.
+fn paint_layers(
+    s: &State,
+    mut stage: El,
+    scene: &Scene,
+    ids: &[Id],
+    [ox, oy]: [f32; 2],
+    z: f32,
+    cull: Option<[f32; 4]>,
+    titles: bool,
+    pack: &StylePack,
+    master_of: &HashMap<&str, Id>,
+    masks: &HashMap<Id, Id>,
+    ancestors: &crate::scene::AncestorIndex,
+) -> El {
+    #[cfg(test)]
+    LAYERS_BUILT.with(|n| n.set(n.get() + ids.len()));
+    let e = &s.editor;
+    for &id in ids {
         let n = &scene.nodes[id];
         if n.hidden || ancestors.ancestor_hidden(id) {
             continue;
@@ -3188,6 +3279,20 @@ fn paint_canvas_at(
     }
     stage
 }
+/// Tells the image cache what these scenes show before any of it is painted.
+fn use_canvas_images(s: &State, scenes: &[&Scene]) {
+    crate::image_asset::use_on_canvas(scenes.iter().flat_map(|scene| {
+        let root = scene.root.as_deref().or_else(|| s.editor.file.parent());
+        scene.nodes.values().filter(|n| !n.hidden).flat_map(move |n| {
+            let fills = n.fills.iter().filter(|l| l.visible).filter_map(|l| match &l.kind {
+                crate::scene::FillKind::Image { asset } => Some(asset.as_str()),
+                _ => None,
+            });
+            n.image.as_deref().into_iter().chain(fills).filter_map(move |rel| Some((root?, rel)))
+        })
+    }));
+}
+
 fn paint_canvas(s: &State, stage: El, scene: &Scene, offset: f32, titles: bool, pack: &StylePack) -> El {
     let e = &s.editor;
     let [vw, vh] = e.viewport;
@@ -3663,6 +3768,7 @@ fn stage(s: &State, scene_hash: u64, pack_hash: u64) -> El {
         let x=(left+range*amount).clamp(2.,(w-2.).max(2.));
         let before=el().absolute(0.,0.).size(x,h).clip_rounded(0.01);
         let after=el().absolute(x,0.).size(w-x,h).clip_rounded(0.01);
+        use_canvas_images(s,&[&e.scene,scene]);
         stage=stage.child(paint_canvas(s,before,&e.scene,0.,false,s.pack()))
             .child(paint_canvas(s,after,scene,x,false,s.pack()))
             .child(el().key("wipe").absolute(x-12.,0.).w(24.).h((h-72.).max(20.))
@@ -3684,6 +3790,7 @@ fn stage(s: &State, scene_hash: u64, pack_hash: u64) -> El {
         let x=(w*e.branch_split_ratio).clamp(2.,(w-2.).max(2.));
         let left=el().key("branch-split-main").absolute(0.,0.).size(x,h).clip_rounded(0.01);
         let right=el().key("branch-split-branch").absolute(x,0.).size(w-x,h).clip_rounded(0.01);
+        use_canvas_images(s,&[&e.scene,&bf.scene]);
         stage=stage.child(paint_canvas(s,left,&e.scene,0.,false,s.pack()))
             .child(paint_canvas(s,right,&bf.scene,x,false,branch_pack))
             .child(el().key("branch-split-divider").absolute(x-12.,0.).w(24.).h(h)
@@ -3742,6 +3849,7 @@ fn stage(s: &State, scene_hash: u64, pack_hash: u64) -> El {
             }
         });
         let artwork = rune::memo(format!("stage-artwork-{}", s.tab_id), artwork_ver, || {
+            use_canvas_images(s, &[art_scene]);
             paint_canvas_at(s, el().absolute(0., 0.), art_scene, [0., 0.], render_z, world_cull, true, art_pack)
         });
         stage = stage.child(
@@ -5256,7 +5364,11 @@ fn branch_chrome(s: &State, mut stage: El, xray_shown: bool) -> El {
 pub fn view(s:&State,w:f32)->El{
     let e=&s.editor;
     // Hash scene & pack ONCE per frame instead of 5x across stage/rail/inspector/footer.
-    let scene_hash = workspace::hash_with(|h| workspace::hash_scene(&e.scene, h));
+    let looks_hash = workspace::hash_with(|h| workspace::hash_looks(&e.scene, h));
+    let scene_hash = workspace::hash_with(|h| {
+        std::hash::Hash::hash(&looks_hash, h);
+        workspace::hash_places(&e.scene, h);
+    });
     let pack_hash = workspace::hash_with(|h| workspace::hash_pack(s.pack(), h));
     let mut body=row().w_full().grow(1.).min_h(0.);
     if !s.shell.rail_hidden && !s.shell.focus_mode {
@@ -5465,6 +5577,7 @@ pub fn view(s:&State,w:f32)->El{
                             .radius(6.)
                             .fill(c(if is_act { 0x26374f } else { PANEL }))
                             .hover(c(HOVER))
+                            .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                             .on_press(move |s: &mut State, tx: &mut Tx| {
                                 if let Err(err) = project::switch_page(s, &pid) {
                                     report(s, Err(err));
@@ -5820,7 +5933,6 @@ pub fn view(s:&State,w:f32)->El{
                 e.active_key_object().hash(h);
                 e.nav.group.hash(h);
                 e.nav.hover.hash(h);
-                e.nav.listed.hash(h);
                 e.nav.collapsed.len().hash(h);
                 let mut collapsed_acc = 0u64;
                 for item in &e.nav.collapsed {
@@ -5833,7 +5945,8 @@ pub fn view(s:&State,w:f32)->El{
                 e.redo.is_empty().hash(h);
                 e.peer.is_some().hash(h);
                 e.session.is_some().hash(h);
-                scene_hash.hash(h);
+                // The Layers list shows no positions, so dragging leaves it alone.
+                if e.page.components_tab { scene_hash } else { looks_hash }.hash(h);
                 workspace::hash_palette(&s.pack().palette, h);
             });
             rune::memo(format!("editor-rail-{}", s.tab_id), rail_ver, build_rail)
@@ -6191,7 +6304,7 @@ pub(super) fn poll_active(
 
 /// Polls a parked (offscreen) tab: never runs decorative motion, canvas animations, or
 /// idle scene-audit hashing, while retaining active background jobs (exports, agent tasks,
-/// Tabor sync, sessions) and slower external-edit checks.
+/// sessions) and slower external-edit checks.
 pub(super) fn poll_parked(
     s: &mut State,
     t: f64,
@@ -6220,8 +6333,7 @@ fn poll_background(
     use scheduler::{Owner, Region, WakeReason};
     let owner = Owner::Tab(s.tab_id);
     // Poll each receiver, including when another one has already produced an update.
-    let changed = publish::poll(s, tx)
-        | super::agent::check(s, tx)
+    let changed = super::agent::check(s, tx)
         | bank::poll(s, tx)
         | board::poll(s, tx)
         | board::poll_curate(s, tx);
@@ -7383,6 +7495,51 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn moving_one_layer_rebuilds_only_the_layers_painted_with_it() {
+        let dir = std::env::temp_dir().join(format!("atomic-runs-{}", uuid::Uuid::new_v4()));
+        let mut s = State::new(Document::new(&dir.join("style.json"), editorial_warm()), false);
+        open(&mut s, dir.join("atomic.json")).unwrap();
+        let mut frame = Node::new("Frame", 0., 0.);
+        frame.frame = true;
+        frame.clip_content = true;
+        let frame = s.editor.scene.add(frame);
+        let ids: Vec<Id> = (0..200)
+            .map(|i| {
+                let mut n = Node::new("Square", (i % 20) as f64 * 10., (i / 20) as f64 * 10.);
+                n.parent = Some(frame);
+                s.editor.scene.add(n)
+            })
+            .collect();
+        let mut rt = Runtime::new(s, super::super::view, (1200., 800.), Env { system_dark: true, scale: 1. });
+        rt.frame(0.);
+        rt.frame(1. / 60.);
+        let built = |rt: &mut Runtime<State>, f: &dyn Fn(&mut Scene)| {
+            LAYERS_BUILT.with(|n| n.set(0));
+            rt.update(|s, _| f(&mut s.editor.scene));
+            rt.frame(1. / 60.);
+            LAYERS_BUILT.with(|n| n.get())
+        };
+        let one = ids[100];
+        let moved = built(&mut rt, &|scene| scene.nodes[one].x += 5.);
+        assert!((1..=LAYER_RUN).contains(&moved), "{moved} layers built");
+        let lists = controls::LISTS_BUILT.with(|n| n.get());
+        built(&mut rt, &|scene| scene.nodes[one].y += 5.);
+        assert_eq!(controls::LISTS_BUILT.with(|n| n.get()), lists, "moving a layer rebuilt the Layers list");
+        let rows = controls::ROWS_BUILT.with(|n| n.get());
+        built(&mut rt, &|scene| scene.nodes[one].frame_title = Some("New name".into()));
+        assert_eq!(controls::LISTS_BUILT.with(|n| n.get()), lists + 1);
+        assert_eq!(controls::ROWS_BUILT.with(|n| n.get()), rows + 1);
+        // What a layer takes from its frame still reaches every layer.
+        assert!(built(&mut rt, &|scene| scene.nodes[frame].corner_radius = Some(12.)) >= 200);
+        assert!(built(&mut rt, &|scene| scene.nodes[frame].hidden = true) >= 200);
+        rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+        built(&mut rt, &|scene| scene.nodes[frame].hidden = false);
+        built(&mut rt, &|scene| scene.nodes[one].is_mask = true);
+        built(&mut rt, &|scene| scene.nodes[one].x += 5.);
+        assert!(rt.stale_memo_reuses().is_empty(), "{:?}", rt.stale_memo_reuses());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
     fn memoized_subtrees_invalidate_without_stale_visuals() {
         let dir = std::env::temp_dir().join(format!("atomic-memo-{}", uuid::Uuid::new_v4()));
         let path = dir.join("atomic.json");
@@ -7651,14 +7808,27 @@ mod tests {
 pub fn close(s: &mut State, _: &mut Tx) -> rune::CloseResponse {
     navigation::close_all(s)
 }
-pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
-    use rfd::{MessageButtons, MessageDialog, MessageDialogResult};
-    use rune::CloseResponse::*;
-    if s.editor.job.is_some() || s.editor.publication.running() || s.editor.peer.as_ref().is_some_and(peer::Peer::busy) {
+/// True while closing would cut off an export, a transfer or a drag.
+fn busy(s: &mut State) -> bool {
+    if crate::headless::dialog_open() {return true;}
+    if s.editor.job.is_some() || s.editor.peer.as_ref().is_some_and(peer::Peer::busy) {
         s.tone=Tone::Bad;s.status = "Wait for the export or transfer to finish".into();
-        return Defer;
+        return true;
     }
-    if s.editor.interacting(){return Defer;}
+    s.editor.interacting()
+}
+/// Saves this tab if it has unsaved work. False means it must stay open.
+pub(super) fn save_before_restart(s: &mut State) -> bool {
+    if busy(s) {return false;}
+    if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {return true;}
+    save(s);
+    !s.dirty() && !s.editor.changed
+}
+pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
+    use rfd::{MessageButtons, MessageDialog};
+    use rune::CloseResponse::*;
+    if busy(s) {return Defer;}
+    if crate::headless::may_discard(s.tab_id) {return Close;}
     let name=s.editor.file.parent().map(file_name).unwrap_or_default();
     if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {
         return Close;
@@ -7666,12 +7836,30 @@ pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
     if crate::headless::blocked("close a document with unsaved changes. Save first or end the script without closing") {
         return Defer;
     }
-    match MessageDialog::new()
+    let question = MessageDialog::new()
         .set_title("Atomic")
         .set_description(format!("Save changes to {name}?"))
-        .set_buttons(MessageButtons::YesNoCancel)
-        .show()
-    {
+        .set_buttons(MessageButtons::YesNoCancel);
+    if cfg!(target_os = "linux") {
+        // The answer comes later, and `finish_close` then repeats this close.
+        crate::headless::ask_close(s, question, move |s, answer| answer_close(s, answer, &name) == Close);
+        return Defer;
+    }
+    let answer = question.show();
+    answer_close(s, answer, &name)
+}
+fn answer_close(s: &mut State, answer: rfd::MessageDialogResult, name: &str) -> rune::CloseResponse {
+    use rfd::MessageDialogResult;
+    use rune::CloseResponse::*;
+    if crate::headless::take_dialog_failure() {
+        if crate::headless::close_again(s.tab_id, std::time::Instant::now()) {
+            return Close;
+        }
+        s.tone = Tone::Bad;
+        s.status = format!("{name} has unsaved changes. Press Ctrl+S to save them, or close again now to lose them.");
+        return Defer;
+    }
+    match answer {
         MessageDialogResult::Yes => {
             if s.editor.file.as_os_str().is_empty() {
                 s.save()
@@ -7724,6 +7912,35 @@ mod scope_tests {
         assert!(!untouched_starter(&s));
     }
 
+    #[test]
+    fn undo_is_limited_by_size_and_by_count_but_keeps_the_last_step() {
+        let mut s = setup();
+        let e = &mut s.editor;
+        for _ in 0..105 {
+            e.record(e.scene.clone());
+        }
+        assert_eq!(e.undo.len(), 100);
+        e.undo.clear();
+
+        let mut big = Scene::default();
+        let mut node = Node::new("Path", 0., 0.);
+        node.d = "M0 0H1".repeat(6 * 1024 * 1024);
+        big.add(node);
+        let step = big.nodes.values().next().unwrap().d.len();
+        for _ in 0..10 {
+            e.record(big.clone());
+        }
+        let kept: usize = e.undo.iter().map(change_bytes).sum();
+        assert!(kept <= UNDO_BYTES && kept + 2 * step > UNDO_BYTES, "kept {kept}");
+        assert_eq!(e.undo_bytes.len(), e.undo.len());
+
+        e.trim_undo(1);
+        assert_eq!(e.undo.len(), 1, "a step over the limit on its own still stays");
+        e.undo.clear();
+        e.record(Scene::default());
+        assert_eq!((e.undo.len(), e.undo_bytes.len()), (1, 1));
+    }
+
     fn setup() -> State {
         let mut s = State::new(
             Document::new(
@@ -7768,10 +7985,9 @@ mod scope_tests {
 }
 
 pub(super) fn import_tokens(s: &mut State) {
-    if let Some(path) = rfd::FileDialog::new()
-        .add_filter("Design tokens", &["json"])
-        .select_file()
-    {
+    let dialog = rfd::FileDialog::new()
+        .add_filter("Design tokens", &["json"]);
+    crate::headless::ask(s, dialog, |d| d.select_file(), move |s, path| {
         let result = fs::read_to_string(path)
             .map_err(|err| err.to_string())
             .and_then(|src| crate::system_tokens::import(&src, &s.doc.pack));
@@ -7784,10 +8000,36 @@ pub(super) fn import_tokens(s: &mut State) {
             }
             Err(err) => report(s, Err(err)),
         }
-    }
+    });
 }
 fn starter_bytes(s: &State) -> Option<Vec<u8>> {
     serde_json::to_vec(&(&s.editor.scene, s.pack())).ok()
+}
+
+/// Rough memory held by one undo step: the layer table plus everything written in the file.
+fn change_bytes(change: &Change) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match change {
+        Change::Canvas(scene, _) | Change::Merge(scene, _, _) => {
+            count.0 = scene.nodes.len() * std::mem::size_of::<Node>();
+            let _ = serde_json::to_writer(&mut count, scene);
+        }
+        Change::Tokens(_) => {}
+    }
+    if let Change::Tokens(pack) | Change::Merge(_, _, pack) = change {
+        let _ = serde_json::to_writer(&mut count, pack);
+    }
+    count.0
 }
 
 fn untouched_starter(s: &State) -> bool {

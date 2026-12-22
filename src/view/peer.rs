@@ -15,11 +15,16 @@ struct Pair {
     pc: Ipv4Addr,
     mac: Ipv4Addr,
 }
+fn config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".atomic-devices.json"))
+}
+/// True when a pair of devices has been set up on this computer.
+pub(super) fn configured() -> bool {
+    config_path().is_some_and(|p| p.is_file())
+}
 fn connect(host: bool) -> Result<Link, String> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .ok_or("No home directory")?;
-    let config = std::fs::read(PathBuf::from(home).join(".atomic-devices.json"))
+    let config = std::fs::read(config_path().ok_or("No home directory")?)
         .map_err(|_| "Set up the Tailscale pair in ~/.atomic-devices.json")?;
     let pair: Pair = serde_json::from_slice(&config).map_err(|e| e.to_string())?;
     if host {
@@ -457,7 +462,6 @@ impl Peer {
                             s.editor.extra.clear();
                             s.editor.agent = None;
                             s.editor.prompt = rune::TextEdit::default();
-                            publish::load(&mut s.editor);
                             comments::load(&mut s.editor);
                         } else {
                             let e = &mut s.editor;
@@ -899,9 +903,9 @@ pub(super) fn request_movie(s: &mut State) {
     choose(s, true, true)
 }
 fn choose(s: &mut State, slate: bool, movie: bool) {
-    let Some(mut peer) = s.editor.peer.take() else {
+    if s.editor.peer.is_none() {
         return;
-    };
+    }
     let ext = if movie { "mov" } else { "png" };
     let name = if movie {
         "Slate PC.mov"
@@ -910,11 +914,13 @@ fn choose(s: &mut State, slate: bool, movie: bool) {
     } else {
         "PC render.png"
     };
-    if let Some(mut path) = rfd::FileDialog::new()
+    let dialog = rfd::FileDialog::new()
         .set_file_name(name)
-        .add_filter(ext.to_uppercase(), &[ext])
-        .select_output()
-    {
+        .add_filter(ext.to_uppercase(), &[ext]);
+    crate::headless::ask(s, dialog, |d| d.select_output(), move |s, mut path| {
+        let Some(mut peer) = s.editor.peer.take() else {
+            return;
+        };
         if path.extension().is_none() {
             path.set_extension(ext);
         }
@@ -930,8 +936,8 @@ fn choose(s: &mut State, slate: bool, movie: bool) {
             s.status = err;
             s.tone = Tone::Bad;
         }
-    }
-    s.editor.peer = Some(peer);
+        s.editor.peer = Some(peer);
+    });
 }
 pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
     let Some(mut peer) = s.editor.peer.take() else {

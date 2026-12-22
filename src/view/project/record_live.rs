@@ -325,7 +325,7 @@ fn open(file: &Path) -> Result<State, String> {
     s.editor.baseline = disk;
     s.editor.last_disk_stamp = Some(stamp);
     s.editor.reset();
-    load_pages(&mut s.editor);
+    let _ = load_pages(&mut s.editor);
     s.status = "Watching live project edits".into();
     Ok(s)
 }

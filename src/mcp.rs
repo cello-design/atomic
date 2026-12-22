@@ -2,6 +2,8 @@
 //! Transactional validate-before-commit edits + <1 ms structural lint + single-turn
 //! write -> bounds -> lint -> PNG loop, fully offline and deterministic.
 
+#[cfg(test)]
+mod guard_tests;
 mod outcome;
 mod voice;
 
@@ -318,13 +320,24 @@ fn project_root_buf(file: &Path) -> PathBuf {
         .unwrap_or_else(|| file.parent().unwrap_or_else(|| Path::new(".")).to_path_buf())
 }
 
+fn page_rel(root: &Path, file: &Path) -> String {
+    file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/")
+}
+
 fn resolve_page_info(file: &Path) -> (String, String) {
     let root = project_root_buf(file);
     let manifest = crate::pages::load_manifest(&root);
     if let Some(meta) = manifest.find_by_file(&root, file) {
         (meta.id.clone(), meta.name.clone())
     } else {
-        ("main".into(), "Canvas".into())
+        // Not listed, or the list can't be read: a file under pages/ is still not the main page.
+        match crate::pages::validate_page_file(&page_rel(&root, file)) {
+            Ok(()) if file.file_name().is_some_and(|n| n != "atomic.json") => {
+                let stem = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                (stem.clone(), stem)
+            }
+            _ => ("main".into(), "Canvas".into()),
+        }
     }
 }
 
@@ -414,7 +427,6 @@ impl Server {
         {
             let env = self.test_voice_env.clone().unwrap_or(voice::VoiceEnv {
                 explicit_cli: None,
-                home_dir: None,
             });
             let limits = self.test_voice_limits.unwrap_or_default();
             voice::check_scene_with(scene, pack, scope, baseline, skip_drafts, &env, limits)
@@ -667,6 +679,9 @@ impl Server {
         if fs::symlink_metadata(&raw).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(format!("Refusing symlink project path: {}", raw.display()));
         }
+        if fs::canonicalize(&raw).is_ok_and(|real| is_sensitive_os_path(&real)) {
+            return Err(format!("Sensitive system path rejected: {}", raw.display()));
+        }
         if raw.file_name().is_some_and(|n| n == "atomic.json") {
             Ok(raw)
         } else if !raw.is_dir() && (raw.extension().is_some() || raw.is_file()) {
@@ -674,6 +689,11 @@ impl Server {
         } else {
             Ok(raw.join("atomic.json"))
         }
+    }
+
+    /// A second project argument as a directory, held to the same rules as `project`.
+    fn project_dir_arg(&self, raw: &str) -> Result<PathBuf, String> {
+        self.resolve_root_file(&json!({ "project": raw })).map(|file| project_root_buf(&file))
     }
 
     fn resolve_project(&self, args: &Value) -> Result<PathBuf, String> {
@@ -685,7 +705,7 @@ impl Server {
             .filter(|s| !s.is_empty())
             && let Some(root) = crate::pages::project_root_for(&file)
         {
-            let manifest = crate::pages::load_manifest(&root);
+            let manifest = crate::pages::read_manifest(&root)?;
             let target = manifest
                 .page_path(&root, page)
                 .ok_or_else(|| format!("Page '{page}' not found in {}", root.display()))?;
@@ -713,7 +733,6 @@ impl Server {
             "atomic_flow_attach_captures" => self.tool_flow_attach_captures(args),
             "atomic_source_search" => self.tool_source_search(args),
             "atomic_source_import" => self.tool_source_import(args),
-            "atomic_inbox_pull" => self.tool_inbox_pull(args),
             "atomic_open" => self.tool_open(args),
             "atomic_isometric" => self.tool_isometric(args),
             "atomic_board" => self.tool_board(args),
@@ -725,6 +744,11 @@ impl Server {
             Ok(ToolOut { mut payload, png }) => {
                 let classified = outcome::classify_ok(name, &payload);
                 outcome::attach_to_payload(&mut payload, classified);
+                if payload["voiceCheck"]["status"] == "not_configured"
+                    && let Some(map) = payload.as_object_mut()
+                {
+                    map.remove("voiceCheck");
+                }
                 let structured = classified.to_structured_json(None);
                 let mut content = vec![json!({
                     "type": "text",
@@ -999,7 +1023,7 @@ impl Server {
                 "componentCount": target.components.len(),
                 "branchCount": crate::branches::list_branches(&root).len(),
                 "hasFlow": crate::journey::flow_path(&root).is_file(),
-                "pages": crate::pages::list_pages(&root),
+                "pages": crate::pages::list_pages(&root)?,
                 "lint": {
                     "ok": report.ok,
                     "errorCount": report.error_count,
@@ -1029,7 +1053,7 @@ impl Server {
             "protoVars": scene.proto_vars,
             "exportBounds": BoundsRect::from(target.export_bounds()),
             "totalNodes": target.order.len(),
-            "pages": crate::pages::load_manifest(&root),
+            "pages": crate::pages::read_manifest(&root)?,
             "deckManifest": scene.deck_manifest,
             "datasets": scene.datasets,
             "availableVessels": crate::vessels::builtin_vessels().into_iter().map(|v| v.id).collect::<Vec<_>>(),
@@ -1063,6 +1087,7 @@ impl Server {
         };
         let voice_report = self.run_voice_check(target, &doc.pack, voice_scope, None, opts.skip_drafts);
         report.review_coverage.apply_voice_outcome(
+            voice_report.is_configured(),
             voice_report.is_full_scene_verified(),
             voice_report.is_delta_verified(),
         );
@@ -1103,7 +1128,7 @@ impl Server {
             .unwrap_or_default();
         if check_divergence || !tile_pages.is_empty() {
             let root = project_root_buf(&file);
-            let manifest = crate::pages::load_manifest(&root);
+            let manifest = crate::pages::read_manifest(&root)?;
             let target = scoped.as_ref().unwrap_or(&scene);
             let mut tile_data: Vec<(Scene, StylePack)> = Vec::new();
             if !tile_pages.is_empty() {
@@ -1161,7 +1186,7 @@ impl Server {
                 .unwrap_or(false);
             if all_pages && scoped.is_none() {
                 let root = project_root_buf(&file);
-                let manifest = crate::pages::load_manifest(&root);
+                let manifest = crate::pages::read_manifest(&root)?;
                 let mut borderline_all: Vec<String> = Vec::new();
                 let mut page_targets: Vec<(String, String, PathBuf)> = Vec::new();
                 for pm in &manifest.pages {
@@ -1318,12 +1343,22 @@ impl Server {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| format!("inputs[{i}] (file) missing 'path'"))?;
-                    let safe_path = resolve_mcp_input_file(
-                        self.default_project.as_deref(),
-                        path_str,
-                        20 * 1024 * 1024,
-                    )
-                    .map_err(|e| format!("inputs[{i}] {e}"))?;
+                    // The file leaves this computer, so it has to belong to the project.
+                    let in_project = |e: String| {
+                        format!("inputs[{i}] {e}. Only files inside the project can be sent. Import the file into the project first.")
+                    };
+                    let mut project_args = serde_json::Map::new();
+                    if let Some(p) = item.get("project").or_else(|| args.get("project")) {
+                        project_args.insert("project".into(), p.clone());
+                    }
+                    let file = self.resolve_root_file(&Value::Object(project_args)).map_err(in_project)?;
+                    if !file.is_file() {
+                        return Err(in_project(format!("No Atomic project at {}", file.display())));
+                    }
+                    let root = project_root_buf(&file);
+                    let safe_path = resolve_mcp_input_file(Some(&root), path_str, 20 * 1024 * 1024)
+                        .and_then(|p| crate::encoding::confine_existing_file(&root, &p))
+                        .map_err(in_project)?;
                     let ext = safe_path.extension().and_then(|e| e.to_str()).unwrap_or("");
                     let (mkind, mime) = MediaKind::from_extension(ext).ok_or_else(|| {
                         format!("inputs[{i}] unsupported media extension '.{ext}'")
@@ -1433,6 +1468,7 @@ impl Server {
     fn tool_create(&self, args: &Value) -> Result<ToolOut, String> {
         let root_file = self.resolve_root_file(args)?;
         let root = project_root_buf(&root_file);
+        optional_png_path(&root, args)?;
         let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
         let page_arg = args
             .get("page")
@@ -1511,11 +1547,14 @@ impl Server {
             }
         }
 
-        let mut pending_manifest: Option<crate::pages::PageManifest> = None;
+        // What the new page builds on: whether the project exists, and its shared style.
+        let shared_state = || (root_file.is_file(), fs::read(root.join("style.json")).ok());
+        let loaded_state = shared_state();
+        let mut pending_page: Option<crate::pages::PageMeta> = None;
         let mut init_main_scene: Option<Scene> = None;
         let (file, mut scene, mut pack, page_id, page_name, is_fresh_project) =
             if let Some(pname) = page_arg {
-            let mut manifest = crate::pages::load_manifest(&root);
+            let manifest = crate::pages::read_manifest(&root)?;
             let (existing_project_id, existing_pack, fresh_root) = if root_file.is_file() {
                 let (s0, d0) = load_project(&root_file)?;
                 (s0.project_id, d0.pack, false)
@@ -1564,7 +1603,7 @@ impl Server {
                 let rel = format!("pages/{slug}.json");
                 crate::pages::validate_page_file(&rel)?;
                 let target = root.join(&rel);
-                manifest.pages.push(crate::pages::PageMeta {
+                pending_page = Some(crate::pages::PageMeta {
                     id: slug.clone(),
                     name: pname.to_owned(),
                     kind: page_kind,
@@ -1576,7 +1615,6 @@ impl Server {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
                 });
-                pending_manifest = Some(manifest);
                 let mut sc = Scene::default();
                 sc.project_id = existing_project_id;
                 sc.root = Some(root.clone());
@@ -1666,6 +1704,7 @@ impl Server {
         );
         let voice_report = self.run_voice_check(&scene, &pack, voice::VoiceScope::Scene, None, false);
         lint_report.review_coverage.apply_voice_outcome(
+            voice_report.is_configured(),
             voice_report.is_full_scene_verified(),
             voice_report.is_delta_verified(),
         );
@@ -1728,6 +1767,18 @@ impl Server {
             None
         } else {
             fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+            // Drawing and checking can take a while, so the lock starts here. If someone saved in
+            // the meantime, stop before writing over it.
+            let lock = acquire_mcp_save_lock(&root)?;
+            if shared_state() != loaded_state {
+                return Err("CONFLICT: the project changed on disk while this page was being made. Re-inspect and retry.".into());
+            }
+            if let Some(page) = &pending_page {
+                let manifest = crate::pages::read_manifest(&root)?;
+                if manifest.pages.iter().any(|p| p.id == page.id) || manifest.find(&page.name).is_some() || file.exists() {
+                    return Err(format!("CONFLICT: a page named '{}' was just added. Re-inspect and retry.", page.name));
+                }
+            }
             // Before any commit records the project, so it lands in the bench list, not Home.
             if ephemeral {
                 crate::recent::write_ephemeral_session_meta(&root)?;
@@ -1735,7 +1786,7 @@ impl Server {
             if let Some(main_sc) = init_main_scene.as_ref()
                 && !root_file.exists()
             {
-                let _ = commit_project_meta(
+                commit_project_meta_locked(
                     &root_file,
                     main_sc,
                     &pack,
@@ -1744,6 +1795,8 @@ impl Server {
                     None,
                     0,
                     None,
+                    None,
+                    &lock,
                     None,
                 )?;
             }
@@ -1764,8 +1817,8 @@ impl Server {
                     let _ = crate::vessels::write_taste_bank_cache(&root)?;
                 }
             }
-            if let Some(manifest) = pending_manifest.as_ref() {
-                crate::pages::save_manifest(&root, manifest)?;
+            if let Some(meta) = pending_page {
+                crate::pages::register_page(&root, meta)?;
             }
             created_pages =
                 commit_staged_pages(&root, &scene.project_id, &ops_ctx.staged_pages, &mut warnings)?;
@@ -1774,7 +1827,6 @@ impl Server {
                 .as_ref()
                 .and_then(|p| p.summary.clone())
                 .unwrap_or_else(|| format!("Created page {page_name} ({} layers)", scene.order.len()));
-            let lock = acquire_mcp_save_lock(&root)?;
             let (ckpt, after) = commit_project_meta_locked(
                 &file,
                 &scene,
@@ -1951,11 +2003,17 @@ impl Server {
 
         // For live main writes, acquire the bounded project SaveLock BEFORE reading page + style.json
         // so concurrent headless writers serialize cleanly without silently losing edits or nesting locks.
+        // A branch has its own lock, held the same way.
         let mut save_lock: Option<crate::pack::SaveLock> = None;
+        let mut branch_lock: Option<crate::pack::SaveLock> = None;
         let (file, orig_scene, orig_doc, simulated_page) = match self.resolve_project(args) {
             Ok(f) => {
+                if !dry_run && branch_id.is_some() {
+                    branch_lock = Some(acquire_mcp_branch_lock(&project_root_buf(&f))?);
+                }
                 if !dry_run && branch_id.is_none() {
                     let lock_root = project_root_buf(&f);
+                    optional_png_path(&lock_root, args)?;
                     save_lock = Some(acquire_mcp_save_lock(&lock_root)?);
                 }
                 let (sc, doc) = load_project(&f)?;
@@ -2016,7 +2074,7 @@ impl Server {
         // When targeting a branch, continue from the existing branch file if present, else fork main.
         // On main, borrow &orig_scene directly so we only clone once into candidate_scene!
         let existing_branch = match branch_id.as_deref() {
-            Some(bid) => crate::branches::load_branch(root, bid).ok(),
+            Some(bid) => crate::branches::load_existing(root, bid)?,
             None => None,
         };
         let (base_scene, base_pack): (&Scene, &StylePack) = match existing_branch.as_ref() {
@@ -2068,6 +2126,7 @@ impl Server {
             false,
         );
         lint_report.review_coverage.apply_voice_outcome(
+            voice_report.is_configured(),
             voice_report.is_full_scene_verified(),
             voice_report.is_delta_verified(),
         );
@@ -2173,7 +2232,9 @@ impl Server {
                     taste_conflicts: taste_conflicts.clone(),
                     updated_at_ms: crate::branches::now_ms(),
                 };
-                let saved_p = crate::branches::save_branch(root, &bf)?;
+                let lock = branch_lock.take().ok_or("Internal error: missing branch lock")?;
+                let saved_p = crate::branches::save_branch_locked(root, &bf, &lock)?;
+                drop(lock);
                 branch_path_str = Some(saved_p.display().to_string());
                 presence = Some(self.commit_presence(
                     &candidate_scene,
@@ -2569,7 +2630,7 @@ impl Server {
             "mov" | "mp4" | "gif" | "webm" => {
                 let out_path_str = render_out_path_arg(args)
                     .ok_or_else(|| format!("Video render format '{format}' requires 'outPath'"))?;
-                let out_path_buf = resolve_mcp_output_path(root, out_path_str)?;
+                let out_path_buf = resolve_export_path(root, out_path_str, &[&format])?;
                 let out_path = out_path_buf.as_path();
                 if let Some(parent) = out_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -2717,7 +2778,7 @@ impl Server {
             "webp" => {
                 let out_path_str = render_out_path_arg(args)
                     .ok_or_else(|| "Format 'webp' requires 'outPath'".to_string())?;
-                let out_path_buf = resolve_mcp_output_path(root, out_path_str)?;
+                let out_path_buf = resolve_export_path(root, out_path_str, &["webp"])?;
                 let out_path = out_path_buf.as_path();
                 if let Some(parent) = out_path.parent()
                     && !parent.as_os_str().is_empty()
@@ -2763,7 +2824,12 @@ impl Server {
                     _ => output::ascii_art(&img, cols, style, false),
                 };
                 let rows = content.lines().count();
-                let written = write_optional_text(root, args, &content)?;
+                let extensions: &[&str] = match format.as_str() {
+                    "ansi" => &["ansi", "ans", "txt"],
+                    "ascii_svg" => &["svg"],
+                    _ => &["txt"],
+                };
+                let written = write_optional_text(root, args, &content, extensions)?;
                 Ok(ToolOut {
                     payload: json!({
                         "format": format,
@@ -2779,7 +2845,7 @@ impl Server {
             }
             "svg" => {
                 let svg = target.svg(&pack.palette);
-                let written = write_optional_text(root, args, &svg)?;
+                let written = write_optional_text(root, args, &svg, &["svg"])?;
                 Ok(ToolOut {
                     payload: json!({
                         "format": "svg",
@@ -2806,7 +2872,7 @@ impl Server {
                 } else {
                     output::component(target, &pack, target.export_bounds())
                 };
-                let written = write_optional_text(root, args, &tsx)?;
+                let written = write_optional_text(root, args, &tsx, &["tsx"])?;
                 Ok(ToolOut {
                     payload: json!({
                         "format": "tsx",
@@ -2821,7 +2887,7 @@ impl Server {
             "json" | "dtcg" => {
                 let bytes = crate::system_tokens::export(&pack)?;
                 let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-                let written = write_optional_text(root, args, &text)?;
+                let written = write_optional_text(root, args, &text, &["json"])?;
                 Ok(ToolOut {
                     payload: json!({
                         "format": "dtcg",
@@ -2834,7 +2900,13 @@ impl Server {
             "deck_html" | "deck" | "html" => {
                 let target_scene = scoped.as_ref().unwrap_or(&scene);
                 let out_path = match render_out_path_arg(args) {
-                    Some(s) => resolve_mcp_output_path(root, s)?,
+                    Some(s) => {
+                        let path = resolve_export_path(root, s, &["html", "htm"])?;
+                        // The bundle writes these beside it.
+                        check_export_target(root, &path.with_extension("pdf"))?;
+                        check_export_target(root, &path.with_extension("receipt.json"))?;
+                        path
+                    }
                     None => root.join(".atomic-generated").join("deck.html"),
                 };
                 let synced_pdf = args
@@ -2860,7 +2932,7 @@ impl Server {
             }
             "journey_html" | "journey" => {
                 let out_path = match render_out_path_arg(args) {
-                    Some(s) => resolve_mcp_output_path(root, s)?,
+                    Some(s) => resolve_export_path(root, s, &["html", "htm"])?,
                     None => root.join(".atomic-generated").join("journey.html"),
                 };
                 let (written, bytes) =
@@ -2884,7 +2956,7 @@ impl Server {
             "prototype_html" | "prototype" | "proto_html" => {
                 let target_scene = scoped.as_ref().unwrap_or(&scene);
                 let out_path = match render_out_path_arg(args) {
-                    Some(s) => resolve_mcp_output_path(root, s)?,
+                    Some(s) => resolve_export_path(root, s, &["html", "htm"])?,
                     None => root.join(".atomic-generated").join("prototype.html"),
                 };
                 let (written, bytes) =
@@ -2909,7 +2981,7 @@ impl Server {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(s) => resolve_mcp_output_path(root, s)?,
+                    Some(s) => resolve_export_path(root, s, &["json"])?,
                     None => root.join("motion-manifest.v1.json"),
                 };
                 let write_tsx = args
@@ -2941,9 +3013,9 @@ impl Server {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(s) => resolve_mcp_output_path(root, s)?,
+                    Some(s) => resolve_handoff_dir(root, s)?,
                     // Same checks as a path the caller names: the project may ship `handoff` as a link.
-                    None => resolve_mcp_output_path(root, "handoff")?,
+                    None => resolve_handoff_dir(root, "handoff")?,
                 };
                 let report =
                     crate::motion_handoff::export_handoff_bundle(root, target, &pack, &out_dir)?;
@@ -2971,16 +3043,7 @@ impl Server {
 
     fn tool_rollback(&self, args: &Value) -> Result<ToolOut, String> {
         let file = self.resolve_project(args)?;
-        let history_dir = project_root_buf(&file).join(".atomic-history");
-        let mut entries: Vec<PathBuf> = fs::read_dir(&history_dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
-            .collect();
-        entries.sort_unstable();
-        entries.reverse();
+        let entries = crate::history::list(&file);
 
         let Some(rev_name) = args.get("checkpoint").and_then(Value::as_str) else {
             let names: Vec<String> = entries
@@ -3000,14 +3063,17 @@ impl Server {
         if rev_name.contains('/') || rev_name.contains('\\') || rev_name.contains("..") {
             return Err("Invalid checkpoint filename".into());
         }
-        let target_path = history_dir.join(rev_name);
-        crate::encoding::confine_existing_file(&history_dir, &target_path)
-            .map_err(|_| format!("Checkpoint not found or invalid: {rev_name}"))?;
+        let target_path = crate::history::find(&file, rev_name)
+            .filter(|path| {
+                crate::encoding::confine_existing_file(path.parent().unwrap_or(Path::new("")), path).is_ok()
+            })
+            .ok_or_else(|| format!("Checkpoint not found or invalid: {rev_name}"))?;
         let raw_bytes = crate::encoding::read_file_bounded(&target_path, MAX_PROJECT_JSON_BYTES)?;
         let text = String::from_utf8(raw_bytes)
             .map_err(|e| format!("Checkpoint {rev_name} is not valid UTF-8: {e}"))?;
         let rev: CheckpointRevision = serde_json::from_str(&text).map_err(|e| e.to_string())?;
         rev.scene.validate()?;
+        crate::history::check_page(&file, &target_path, &rev.scene)?;
         let saved = commit_project(&file, &rev.scene, &rev.style, "mcp-rollback")?;
         let lint_report = lint::check(&rev.scene, &rev.style);
         Ok(ToolOut {
@@ -3170,6 +3236,7 @@ impl Server {
                         png: None,
                     });
                 }
+                let branch_lock = acquire_mcp_branch_lock(root)?;
                 let mut bf = crate::branches::load_branch(root, &bid)?;
                 let (merged, added, updated) =
                     crate::branches::merge_branch_into_main(&main_scene, &bf.scene, accept_pinned)?;
@@ -3194,12 +3261,14 @@ impl Server {
                     false,
                 );
                 lint_rep.review_coverage.apply_voice_outcome(
+                    voice_rep.is_configured(),
                     voice_rep.is_full_scene_verified(),
                     voice_rep.is_delta_verified(),
                 );
                 let lint_blocked = !lint_rep.ok;
                 let voice_blocked = voice_rep.is_blocking();
                 if lint_blocked || voice_blocked {
+                    drop(branch_lock);
                     drop(save_lock);
                     let error_code = if lint_blocked {
                         "LINT_BLOCKED"
@@ -3260,7 +3329,8 @@ impl Server {
                 )?;
                 bf.status = crate::branches::BranchStatus::Accepted;
                 bf.updated_at_ms = crate::branches::now_ms();
-                let _ = crate::branches::save_branch(root, &bf)?;
+                crate::branches::save_branch_locked(root, &bf, &branch_lock)?;
+                drop(branch_lock);
                 drop(save_lock);
                 let (page_id, _) = resolve_page_info(&file);
                 let rec = self.commit_presence(
@@ -3309,10 +3379,11 @@ impl Server {
                     .and_then(Value::as_str)
                     .ok_or_else(|| "atomic_branch action 'dismiss' requires 'branch'".to_string())?;
                 let bid = crate::branches::sanitize_branch_id(raw_b)?;
+                let lock = acquire_mcp_branch_lock(root)?;
                 let mut bf = crate::branches::load_branch(root, &bid)?;
                 bf.status = crate::branches::BranchStatus::Dismissed;
                 bf.updated_at_ms = crate::branches::now_ms();
-                crate::branches::save_branch(root, &bf)?;
+                crate::branches::save_branch_locked(root, &bf, &lock)?;
                 Ok(ToolOut {
                     payload: json!({
                         "dismissed": true,
@@ -3372,6 +3443,14 @@ impl Server {
         let root_buf = project_root_buf(&file);
         let root = root_buf.as_path();
         let (scene, _doc) = load_project(&file)?;
+        let dry_run = args
+            .get("dryRun")
+            .or_else(|| args.get("dry_run"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Held from reading flow.json to writing it. A script replaces the flow and may ask a
+        // decision service first, so it locks after that.
+        let mut lock = None;
         let check_scent = args
             .get("checkScent")
             .or_else(|| args.get("check_scent"))
@@ -3385,8 +3464,14 @@ impl Server {
                 flow_lint.scent_check = Some(run_flow_scent_check(&script));
             }
             let compiled = script.compile_to_journey()?;
+            if !dry_run {
+                lock = Some(acquire_mcp_save_lock(root)?);
+            }
             (compiled, Some(flow_lint))
         } else {
+            if !dry_run {
+                lock = Some(acquire_mcp_save_lock(root)?);
+            }
             (crate::journey::load_flow(root)?, None)
         };
 
@@ -3433,6 +3518,10 @@ impl Server {
                 }
                 let mut node: crate::journey::FlowNode = serde_json::from_value(item)
                     .map_err(|e| format!("Invalid FlowNode: {e}"))?;
+                for rel in [&node.captures.light, &node.captures.dark].into_iter().flatten() {
+                    crate::image_asset::validate_relative_lexical(rel)
+                        .map_err(|_| format!("Capture '{rel}' must be a path inside the project"))?;
+                }
                 if let Some(existing) = flow.nodes.iter_mut().find(|x| x.id == node.id) {
                     // Preserve attached captures if omitted in upsert payload.
                     if node.captures.is_empty() && !existing.captures.is_empty() {
@@ -3497,15 +3586,9 @@ impl Server {
         }
 
         flow.validate()?;
-        let dry_run = args
-            .get("dryRun")
-            .or_else(|| args.get("dry_run"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let saved_path = if dry_run {
-            None
-        } else {
-            Some(crate::journey::save_flow(root, &flow)?.display().to_string())
+        let saved_path = match lock.take() {
+            Some(lock) => Some(crate::journey::save_flow_locked(root, &flow, &lock)?.display().to_string()),
+            None => None,
         };
         let compiled_nodes = flow.nodes.len();
         let compiled_edges = flow.edges.len();
@@ -3541,7 +3624,6 @@ impl Server {
         let root_buf = project_root_buf(&file);
         let root = root_buf.as_path();
         let (scene, _doc) = load_project(&file)?;
-        let mut flow = crate::journey::load_flow(root)?;
         let mut items: Vec<(String, String, String)> = Vec::new();
         if let Some(arr) = args.get("captures").and_then(Value::as_array) {
             for item in arr {
@@ -3572,13 +3654,16 @@ impl Server {
             return Err("atomic_flow_attach_captures requires 'captures' array or ('nodeId', 'path')".into());
         }
 
+        let lock = acquire_mcp_save_lock(root)?;
+        let mut flow = crate::journey::load_flow(root)?;
         let mut attached = Vec::new();
         for (nid, mode, src) in items {
             let safe_src = resolve_mcp_input_file(Some(root), &src, 16 * 1024 * 1024)?;
             let rel = crate::journey::attach_capture(root, &mut flow, &nid, &mode, &safe_src)?;
             attached.push(json!({ "nodeId": nid, "mode": mode, "relativePath": rel }));
         }
-        let saved_path = crate::journey::save_flow(root, &flow)?;
+        let saved_path = crate::journey::save_flow_locked(root, &flow, &lock)?;
+        drop(lock);
         let report = crate::journey::inspect_flow_graph(flow, &scene);
         Ok(ToolOut {
             payload: json!({
@@ -3601,9 +3686,9 @@ impl Server {
             return Err(format!("Project folder not found: {}", root.display()));
         }
         let action = args.get("action").and_then(Value::as_str).map(str::trim).unwrap_or("inspect");
-        let mut board = crate::moodboard::load(&root)?;
-        let mut project = if file.is_file() { Some(load_project(&file)?) } else { None };
         if action == "inspect" {
+            let board = crate::moodboard::load(&root)?;
+            let project = if file.is_file() { Some(load_project(&file)?) } else { None };
             let refs = project.as_ref().map_or(&[][..], |(scene, _)| scene.media_refs.as_slice());
             return Ok(ToolOut { payload: board_summary(&root, &board, refs), png: None });
         }
@@ -3615,21 +3700,44 @@ impl Server {
         if ops.is_empty() || ops.len() > 512 {
             return Err("batch takes 1 to 512 ops".into());
         }
+        let act_of = |op: &'_ Value| -> String {
+            if action == "batch" { op.get("action").and_then(Value::as_str).unwrap_or("").to_owned() } else { action.to_owned() }
+        };
+        let blame = |i: usize, act: &str, e: String| {
+            if action == "batch" { format!("ops[{i}] {act}: {e} (nothing was written)") } else { format!("{act}: {e}") }
+        };
+        // Pictures are read and decoded before the lock. Then the board and the project are read,
+        // changed and written while it is held.
+        let mut pinned = Vec::with_capacity(ops.len());
+        for (i, op) in ops.iter().enumerate() {
+            let act = act_of(op);
+            let pin = if act == "add_image" {
+                Some(pin_board_image(&root, file.is_file(), op).map_err(|e| blame(i, &act, e))?)
+            } else {
+                None
+            };
+            pinned.push(pin);
+        }
+        let lock = acquire_mcp_save_lock(&root)?;
+        let mut board = crate::moodboard::load(&root)?;
+        let mut project = if file.is_file() { Some(load_project(&file)?) } else { None };
         let mut refs_changed = false;
         let mut results = Vec::with_capacity(ops.len());
-        for (i, op) in ops.iter().enumerate() {
-            let act = if action == "batch" { op.get("action").and_then(Value::as_str).unwrap_or("") } else { action };
-            let out = board_op(&root, &mut board, &mut project, &mut refs_changed, act, op).map_err(|e| {
-                if action == "batch" { format!("ops[{i}] {act}: {e} (nothing was written)") } else { format!("{act}: {e}") }
-            })?;
+        for (i, (op, pin)) in ops.iter().zip(pinned).enumerate() {
+            let act = act_of(op);
+            let out = board_op(&mut board, &mut project, &mut refs_changed, &act, op, pin).map_err(|e| blame(i, &act, e))?;
             results.push(out);
         }
         board.sanitize();
         crate::moodboard::save(&root, &board)?;
         let mut checkpoint = None;
         if refs_changed && let Some((scene, doc)) = &project {
-            checkpoint = Some(commit_project(&file, scene, &doc.pack, "mcp-board")?);
+            let (name, _) = commit_project_meta_locked(
+                &file, scene, &doc.pack, "mcp-board", None, None, 0, None, None, &lock, None,
+            )?;
+            checkpoint = Some(name);
         }
+        drop(lock);
         // A single action answers flat ({ id, kind, ... }); a batch lists one result per op.
         let mut payload = if action == "batch" { json!({ "results": results }) } else { results.swap_remove(0) };
         payload["committed"] = json!(true);
@@ -3784,8 +3892,12 @@ impl Server {
                 .or_else(|| args.get("target"))
                 .and_then(Value::as_str)
             {
+                // The download is done: lock, then read the project again before changing it.
+                let lock = (!dry_run && branch_id.is_none()).then(|| acquire_mcp_save_lock(root)).transpose()?;
+                let branch_lock = (!dry_run && branch_id.is_some()).then(|| acquire_mcp_branch_lock(root)).transpose()?;
+                let (orig_scene, orig_doc) = if !dry_run { load_project(&file)? } else { (orig_scene, orig_doc) };
                 let existing_branch = match branch_id.as_deref() {
-                    Some(bid) => crate::branches::load_branch(root, bid).ok(),
+                    Some(bid) => crate::branches::load_existing(root, bid)?,
                     None => None,
                 };
                 let (base_scene, base_pack): (&Scene, &StylePack) = match existing_branch.as_ref() {
@@ -3816,7 +3928,7 @@ impl Server {
                         .unwrap_or_else(|| node_id_str(tid)),
                 );
                 if !dry_run {
-                    if let Some(ref bid) = branch_id {
+                    if let (Some(bid), Some(branch_lock)) = (&branch_id, &branch_lock) {
                         let eff_prov = provenance.clone().unwrap_or(crate::branches::ActorProvenance {
                             actor: "agent".into(),
                             ticket: None,
@@ -3840,9 +3952,11 @@ impl Server {
                             taste_conflicts: vec![],
                             updated_at_ms: crate::branches::now_ms(),
                         };
-                        crate::branches::save_branch(root, &bf)?;
-                    } else {
-                        commit_project(&file, &next_scene, base_pack, "mcp-glsl-study")?;
+                        crate::branches::save_branch_locked(root, &bf, branch_lock)?;
+                    } else if let Some(lock) = &lock {
+                        commit_project_meta_locked(
+                            &file, &next_scene, base_pack, "mcp-glsl-study", None, None, 0, None, None, lock, None,
+                        )?;
                     }
                 }
             }
@@ -3887,7 +4001,6 @@ impl Server {
                 use_basis: c.use_basis.clone(),
                 license: c.license.clone(),
                 adapter: c.adapter.clone(),
-                tabor_inbox_id: None,
             }
         } else {
             let tags = sm
@@ -3918,7 +4031,6 @@ impl Server {
                     let a = sm_str("adapter", "adapter");
                     if a.is_empty() { "local".into() } else { a }
                 },
-                tabor_inbox_id: None,
             }
         };
 
@@ -3947,29 +4059,13 @@ impl Server {
             }
             // Reuse validated HTTPS URL import via temporary staging check below.
             let valid = crate::inspiration::validate_https_url(u)?;
-            let mut cmd = crate::encoding::quiet_command(if cfg!(windows) { "curl.exe" } else { "curl" });
-            cmd.args([
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-redirs",
-                "3",
-                "--max-time",
-                "15",
-                "--max-filesize",
-                "16777216",
-                &valid,
-            ]);
-            let out = cmd.output().map_err(|e| format!("Failed fetching URL: {e}"))?;
-            if !out.status.success() {
-                return Err(format!("Failed downloading image URL ({})", out.status));
-            }
-            if out.stdout.len() > 16 * 1024 * 1024 {
-                return Err("Downloaded image exceeded 16 MB limit".into());
-            }
-            out.stdout
+            crate::encoding::fetch_public(&crate::encoding::WebGet {
+                url: &valid,
+                accept: "image/*",
+                bearer: None,
+                max_bytes: 16 * 1024 * 1024,
+                own_server: false,
+            })?
         } else {
             return Err("atomic_source_import requires 'path', 'url', or 'candidate'".into());
         };
@@ -3977,9 +4073,14 @@ impl Server {
         let (photo, sidecar_obj, sidecar_bytes) =
             crate::inspiration::build_reference_with_sidecar(&raw_bytes, meta)?;
         let sidecar_rel = crate::inspiration::sidecar_rel_path(&photo.file);
+        let staged = drop_on_canvas.then(|| crate::image_asset::stage_bytes(&raw_bytes)).transpose()?;
 
+        // The slow part is done: lock, then read the project again before changing it.
+        let lock = (!dry_run && branch_id.is_none()).then(|| acquire_mcp_save_lock(root)).transpose()?;
+        let branch_lock = (!dry_run && branch_id.is_some()).then(|| acquire_mcp_branch_lock(root)).transpose()?;
+        let (orig_scene, orig_doc) = if !dry_run { load_project(&file)? } else { (orig_scene, orig_doc) };
         let existing_branch = match branch_id.as_deref() {
-            Some(bid) => crate::branches::load_branch(root, bid).ok(),
+            Some(bid) => crate::branches::load_existing(root, bid)?,
             None => None,
         };
         let (base_scene, base_pack): (&Scene, &StylePack) = match existing_branch.as_ref() {
@@ -3994,8 +4095,7 @@ impl Server {
 
         let mut canvas_node_id: Option<String> = None;
         let mut staged_canvas_img: Option<(String, Vec<u8>)> = None;
-        if drop_on_canvas {
-            let (rel, iw, ih, png_bytes) = crate::image_asset::stage_bytes(&raw_bytes)?;
+        if let Some((rel, iw, ih, png_bytes)) = staged {
             let max_side = 360.0_f64;
             let scale = (max_side / (iw.max(ih).max(1) as f64)).min(1.0);
             let w = (iw as f64 * scale).max(48.);
@@ -4034,7 +4134,7 @@ impl Server {
             if let Some((rel, bytes)) = staged_canvas_img {
                 crate::image_asset::commit_staged(root, &rel, &bytes)?;
             }
-            if let Some(ref bid) = branch_id {
+            if let (Some(bid), Some(branch_lock)) = (&branch_id, &branch_lock) {
                 let eff_prov = provenance.clone().unwrap_or(crate::branches::ActorProvenance {
                     actor: "agent".into(),
                     ticket: None,
@@ -4058,9 +4158,12 @@ impl Server {
                     taste_conflicts: vec![],
                     updated_at_ms: crate::branches::now_ms(),
                 };
-                branch_path = Some(crate::branches::save_branch(root, &bf)?.display().to_string());
-            } else {
-                checkpoint = Some(commit_project(&file, &next_scene, base_pack, "mcp-source-import")?);
+                branch_path = Some(crate::branches::save_branch_locked(root, &bf, branch_lock)?.display().to_string());
+            } else if let Some(lock) = &lock {
+                let (name, _) = commit_project_meta_locked(
+                    &file, &next_scene, base_pack, "mcp-source-import", None, None, 0, None, None, lock, None,
+                )?;
+                checkpoint = Some(name);
             }
         }
 
@@ -4076,89 +4179,6 @@ impl Server {
                 "sidecarPath": sidecar_rel,
                 "savedToTasteBank": save_bank && !dry_run,
                 "canvasNodeId": canvas_node_id,
-            }),
-            png: None,
-        })
-    }
-
-    fn tool_inbox_pull(&self, args: &Value) -> Result<ToolOut, String> {
-        let file = self.resolve_project(args)?;
-        let root_buf = project_root_buf(&file);
-        let root = root_buf.as_path();
-        let (orig_scene, orig_doc) = load_project(&file)?;
-        let dry_run = args
-            .get("dryRun")
-            .or_else(|| args.get("dry_run"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let ack = args.get("ack").and_then(Value::as_bool).unwrap_or(true);
-        let save_bank = args
-            .get("saveToTasteBank")
-            .or_else(|| args.get("save_to_taste_bank"))
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let branch_id = args
-            .get("branch")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("main"))
-            .map(crate::branches::sanitize_branch_id)
-            .transpose()?;
-
-        let existing_branch = match branch_id.as_deref() {
-            Some(bid) => crate::branches::load_branch(root, bid).ok(),
-            None => None,
-        };
-        let (base_scene, base_pack): (&Scene, &StylePack) = match existing_branch.as_ref() {
-            Some(bf) => (&bf.scene, &bf.style),
-            None => (&orig_scene, &orig_doc.pack),
-        };
-
-        let report = crate::inspiration::pull_tabor_inbox_with_options(
-            root,
-            &base_scene.media_refs,
-            ack,
-            save_bank,
-            dry_run,
-            &base_pack.name,
-        )?;
-        let mut checkpoint = None;
-        let mut branch_path = None;
-        if !dry_run && !report.imported.is_empty() {
-            let mut next_scene = base_scene.clone();
-            for photo in &report.imported {
-                if next_scene.media_refs.len() < crate::references::LIMIT
-                    && !next_scene.media_refs.iter().any(|r| r.file == photo.file)
-                {
-                    next_scene.media_refs.push(photo.clone());
-                }
-            }
-            if let Some(ref bid) = branch_id {
-                let bf = crate::branches::BranchFile {
-                    schema_version: 1,
-                    id: bid.clone(),
-                    status: crate::branches::BranchStatus::Pending,
-                    base_project_id: orig_scene.project_id.clone(),
-                    provenance: parse_provenance(args)?,
-                    scene: next_scene,
-                    style: base_pack.clone(),
-                    taste_conflicts: vec![],
-                    updated_at_ms: crate::branches::now_ms(),
-                };
-                branch_path = Some(crate::branches::save_branch(root, &bf)?.display().to_string());
-            } else {
-                checkpoint = Some(commit_project(&file, &next_scene, base_pack, "mcp-inbox-pull")?);
-            }
-        }
-
-        Ok(ToolOut {
-            payload: json!({
-                "committed": !dry_run && !report.imported.is_empty(),
-                "dryRun": dry_run,
-                "branch": branch_id,
-                "branchPath": branch_path,
-                "checkpoint": checkpoint,
-                "report": report,
             }),
             png: None,
         })
@@ -4217,7 +4237,7 @@ impl Server {
             if crate::recent::try_handoff_to_running_window(&req) {
                 "live_window"
             } else {
-                let exe = std::env::current_exe()
+                let exe = crate::updater::app_exe()
                     .map_err(|e| format!("Cannot locate Atomic executable: {e}"))?;
                 crate::encoding::quiet_command(exe)
                     .arg(&url)
@@ -4271,6 +4291,8 @@ impl Server {
             .or_else(|| args.get("include_provenance"))
             .and_then(Value::as_bool);
         let mut result = json!({});
+        // Every change holds the save lock from reading the page list to writing it.
+        let lock = || acquire_mcp_save_lock(&root);
         match action {
             "list" => {
                 if include_provenance != Some(false) {
@@ -4282,7 +4304,8 @@ impl Server {
             }
             "create" => {
                 let name = need("name")?;
-                let mut manifest = pages::load_manifest(&root);
+                let _lock = lock()?;
+                let mut manifest = pages::read_manifest(&root)?;
                 if let Some(existing) = manifest.find(name) {
                     return Err(format!("A page named '{}' already exists (id '{}')", existing.name, existing.id));
                 }
@@ -4298,11 +4321,13 @@ impl Server {
             }
             "set_group" => {
                 let page_ref = need("page")?;
+                let _lock = lock()?;
                 let manifest = pages::set_page_group(&root, page_ref, s("group").map(str::to_owned))?;
                 let meta = manifest.find(page_ref).cloned();
                 result = json!({ "page": meta });
             }
             "rename" => {
+                let _lock = lock()?;
                 let meta = pages::rename_page(&root, need("page")?, need("name")?)?;
                 result = json!({ "page": meta });
             }
@@ -4311,30 +4336,40 @@ impl Server {
                     .get("index")
                     .and_then(Value::as_u64)
                     .ok_or("atomic_page 'reorder' requires 'index' (0-based)")?;
+                let _lock = lock()?;
                 pages::reorder_page(&root, need("page")?, index as usize)?;
             }
             "duplicate" => {
+                let _lock = lock()?;
                 let meta = pages::duplicate_page(&root, need("page")?, s("name"))?;
                 result = json!({ "page": meta });
             }
             "delete" => {
+                let _lock = lock()?;
                 let meta = pages::delete_page(&root, need("page")?)?;
                 result = json!({ "deleted": meta });
             }
             "move" => {
-                let to = project_dir_arg(need("toProject")?);
+                let to = self.project_dir_arg(need("toProject")?)?;
                 let remove = args.get("removeSource").and_then(Value::as_bool).unwrap_or(false);
+                if !to.join("atomic.json").is_file() {
+                    return Err(format!("No Atomic project at {} (atomic.json missing)", to.display()));
+                }
+                let _lock = lock()?;
+                let same = fs::canonicalize(&to).is_ok_and(|t| fs::canonicalize(&root).is_ok_and(|r| r == t));
+                let _to_lock = if same { None } else { Some(acquire_mcp_save_lock(&to)?) };
                 let report = pages::move_page(&root, need("page")?, &to, s("asName"), remove)?;
                 result = json!({ "toProject": to.display().to_string(), "transfer": report });
             }
             "import_pass" => {
-                let from = project_dir_arg(need("fromProject")?);
+                let from = self.project_dir_arg(need("fromProject")?)?;
                 let source = match (s("fromBranch"), s("fromPage")) {
                     (Some(b), None) => pages::PassSource::Branch(b),
                     (None, Some(p)) => pages::PassSource::Page(p),
                     (None, None) => pages::PassSource::Page("main"),
                     (Some(_), Some(_)) => return Err("Pass either 'fromPage' or 'fromBranch', not both".into()),
                 };
+                let _lock = lock()?;
                 let report = pages::import_pass(&root, &from, source, need("asPage")?, kind)?;
                 result = json!({ "fromProject": from.display().to_string(), "transfer": report });
             }
@@ -4367,6 +4402,7 @@ impl Server {
                 }
                 let gap = args.get("gap").and_then(Value::as_f64).unwrap_or(80.0);
                 let replace = args.get("replaceTarget").and_then(Value::as_bool).unwrap_or(false);
+                let _lock = lock()?;
                 let (meta, frames) = pages::synthesize(&root, target_page, kind, &sources, gap, replace)?;
                 result = json!({ "page": meta, "frames": frames });
             }
@@ -4374,8 +4410,9 @@ impl Server {
                 let sb_path_str = s("storyboardPath")
                     .or_else(|| s("storyboard_path"))
                     .ok_or("atomic_page 'import_storyboard' requires 'storyboardPath'")?;
-                let sb_path = PathBuf::from(sb_path_str);
+                let sb_path = resolve_mcp_input_file(Some(&root), sb_path_str, MAX_PROJECT_JSON_BYTES)?;
                 let sb = crate::motion_handoff::load_storyboard(&sb_path)?;
+                let _lock = lock()?;
                 let doc = Document::open(&root.join("style.json")).map_err(|e| e.to_string())?;
                 let mut scene = crate::motion_handoff::import_storyboard_to_scene(&sb, &doc.pack);
                 let pid = pages::project_id_of(&root).unwrap_or_default();
@@ -4385,16 +4422,14 @@ impl Server {
                 scene.root = Some(root.clone());
 
                 let page_name = s("page").unwrap_or("storyboard");
-                let mut manifest = pages::load_manifest(&root);
+                let mut manifest = pages::read_manifest(&root)?;
                 let meta = if let Some(existing) = manifest.find(page_name).cloned() {
                     pages::write_page_scene(&root, &existing.file, &scene)?;
-                    if existing.kind != PageKind::Motion {
-                        if let Some(m) = manifest.pages.iter_mut().find(|p| p.id == existing.id) {
-                            m.kind = PageKind::Motion;
-                        }
-                        pages::save_manifest(&root, &manifest)?;
+                    if existing.kind == PageKind::Motion {
+                        existing
+                    } else {
+                        pages::set_page_kind(&root, &existing.id, PageKind::Motion)?
                     }
-                    manifest.find(&existing.id).cloned().unwrap_or(existing)
                 } else {
                     let (m, _) = pages::create_page_with_scene(
                         &root,
@@ -4407,7 +4442,9 @@ impl Server {
                     m
                 };
                 let sidecar = crate::motion_handoff::storyboard_sidecar_path(&root, &meta.id);
-                let _ = crate::motion_handoff::save_storyboard(&sidecar, &sb);
+                if crate::encoding::reject_symlink_chain(&root, &sidecar).is_ok() {
+                    let _ = crate::motion_handoff::save_storyboard(&sidecar, &sb);
+                }
                 result = json!({
                     "page": meta,
                     "storyboardPath": sb_path.display().to_string(),
@@ -4419,8 +4456,8 @@ impl Server {
                 let sb_path_str = s("storyboardPath")
                     .or_else(|| s("storyboard_path"))
                     .ok_or("atomic_page 'export_storyboard' requires 'storyboardPath'")?;
-                let sb_path = PathBuf::from(sb_path_str);
-                let manifest = pages::load_manifest(&root);
+                let sb_path = resolve_mcp_output_path(&root, sb_path_str)?;
+                let manifest = pages::read_manifest(&root)?;
                 let meta = if let Some(page_ref) = s("page") {
                     manifest
                         .find(page_ref)
@@ -4453,9 +4490,16 @@ impl Server {
                         None
                     }
                 });
+                check_export_extension(&sb_path, &["json"])?;
+                // Updating the storyboard this page came from is the point, wherever it is.
+                if crate::motion_handoff::load_storyboard(&sb_path).is_err() {
+                    check_export_target(&root, &sb_path)?;
+                }
                 let exported = crate::motion_handoff::export_scene_to_storyboard(&scene, base.as_ref());
                 crate::motion_handoff::save_storyboard(&sb_path, &exported)?;
-                let _ = crate::motion_handoff::save_storyboard(&sidecar, &exported);
+                if crate::encoding::reject_symlink_chain(&root, &sidecar).is_ok() {
+                    let _ = crate::motion_handoff::save_storyboard(&sidecar, &exported);
+                }
                 result = json!({
                     "page": meta,
                     "storyboardPath": sb_path.display().to_string(),
@@ -4472,7 +4516,7 @@ impl Server {
         let mut payload = json!({
             "action": action,
             "project": root.display().to_string(),
-            "pages": pages::list_pages(&root),
+            "pages": pages::list_pages(&root)?,
         });
         if let (Some(dst), Some(src)) = (payload.as_object_mut(), result.as_object()) {
             for (k, v) in src {
@@ -4486,7 +4530,6 @@ impl Server {
         let file = self.resolve_project(args)?;
         let root_buf = project_root_buf(&file);
         let root = root_buf.as_path();
-        let (orig_scene, orig_doc) = load_project(&file)?;
         let branch_arg = args
             .get("branch")
             .and_then(Value::as_str)
@@ -4495,9 +4538,17 @@ impl Server {
         let branch_id = branch_arg
             .map(crate::branches::sanitize_branch_id)
             .transpose()?;
+        let dry_run = args
+            .get("dryRun")
+            .or_else(|| args.get("dry_run"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let lock = (!dry_run && branch_id.is_none()).then(|| acquire_mcp_save_lock(root)).transpose()?;
+        let branch_lock = (!dry_run && branch_id.is_some()).then(|| acquire_mcp_branch_lock(root)).transpose()?;
+        let (orig_scene, orig_doc) = load_project(&file)?;
         let provenance = parse_provenance(args)?;
         let existing_branch = match branch_id.as_deref() {
-            Some(bid) => crate::branches::load_branch(root, bid).ok(),
+            Some(bid) => crate::branches::load_existing(root, bid)?,
             None => None,
         };
         let (base_scene, base_pack): (&Scene, &StylePack) = match existing_branch.as_ref() {
@@ -4597,11 +4648,6 @@ impl Server {
         let opts = parse_lint_options(args, &candidate_pack);
         let lint_report = lint::check_with_options(&target_scene, &candidate_pack, &opts);
 
-        let dry_run = args
-            .get("dryRun")
-            .or_else(|| args.get("dry_run"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(true);
         let committed = !dry_run && (!strict || lint_report.ok);
 
@@ -4625,7 +4671,7 @@ impl Server {
         let mut checkpoint: Option<String> = None;
         let mut branch_path_str: Option<String> = None;
         if committed {
-            if let Some(ref bid) = branch_id {
+            if let (Some(bid), Some(branch_lock)) = (&branch_id, &branch_lock) {
                 let bf = crate::branches::BranchFile {
                     schema_version: 1,
                     id: bid.clone(),
@@ -4638,18 +4684,18 @@ impl Server {
                     updated_at_ms: crate::branches::now_ms(),
                 };
                 branch_path_str = Some(
-                    crate::branches::save_branch(root, &bf)?
+                    crate::branches::save_branch_locked(root, &bf, branch_lock)?
                         .display()
                         .to_string(),
                 );
-            } else {
+            } else if let Some(lock) = &lock {
                 let prov_label = self.provider_label(provenance.as_ref());
                 let (_, page_name) = resolve_page_info(&file);
                 let summary = provenance
                     .as_ref()
                     .and_then(|p| p.summary.clone())
                     .unwrap_or_else(|| format!("Added isometric diagram on {page_name}"));
-                checkpoint = Some(commit_project_meta(
+                let (name, _) = commit_project_meta_locked(
                     &file,
                     &candidate_scene,
                     &candidate_pack,
@@ -4659,9 +4705,14 @@ impl Server {
                     mat.node_ids.len(),
                     arg_thread_id(args),
                     Some(&orig_scene),
-                )?);
+                    lock,
+                    None,
+                )?;
+                checkpoint = Some(name);
             }
         }
+        drop(lock);
+        drop(branch_lock);
 
         let svg_path = if let Some(sp) = args
             .get("svgPath")
@@ -4671,7 +4722,7 @@ impl Server {
             .filter(|s| !s.trim().is_empty())
             .filter(|_| args.get("svg").is_some() || args.get("spec").is_some())
         {
-            let p = resolve_mcp_output_path(root, sp)?;
+            let p = resolve_export_path(root, sp, &["svg"])?;
             if let Some(parent) = p.parent()
                 && !parent.as_os_str().is_empty()
             {
@@ -4792,7 +4843,7 @@ const PATH_ARG_KEYS: &[&str] = &[
     "pngPath", "png_path", "fromProject", "from_project", "toProject", "to_project",
     "sourcePath", "source_path", "svgPath", "svg_path", "svgOut", "svg_out",
     "fontPath", "font_path", "slateInbox", "slate_inbox", "addPath", "image",
-    "imagePath", "image_path", "file", "dir",
+    "imagePath", "image_path", "file", "dir", "storyboardPath", "storyboard_path",
 ];
 
 /// Normalizes every path-like string argument once at the MCP boundary (see
@@ -4903,6 +4954,49 @@ fn is_sensitive_os_path(p: &Path) -> bool {
         }
     }
     false
+}
+
+/// Folders that hold sign-ins, mail or browser data. Tools never read from these, even though
+/// people may import pictures from other places outside the project.
+fn is_private_folder(p: &Path) -> bool {
+    let norm = format!("{}/", p.to_string_lossy().replace('\\', "/").to_ascii_lowercase());
+    is_sensitive_os_path(p)
+        || [
+            "/.config/", "/.docker/", "/.azure/", "/.password-store/", "/.mozilla/", "/.thunderbird/",
+            "/.env/", "/.git/", "/.local/share/keyrings/",
+            "/library/mail/", "/library/messages/", "/library/safari/", "/library/cookies/",
+            "/library/application support/google/", "/library/application support/firefox/",
+            "/appdata/roaming/microsoft/", "/appdata/local/microsoft/credentials/",
+            "/appdata/local/microsoft/edge/", "/appdata/local/google/", "/appdata/roaming/mozilla/",
+            "/appdata/roaming/gnupg/",
+        ]
+        .iter()
+        .any(|private| norm.contains(private))
+}
+
+/// Checks an absolute path outside the project: no private folder and no link on the way there.
+/// The first folder below the root may be a link (`/tmp` on macOS, `/home` on some Linux systems).
+fn check_outside_path(path: &Path) -> Result<(), String> {
+    use std::path::Component;
+    if is_private_folder(path) {
+        return Err(format!("Refusing to read private folder: {}", path.display()));
+    }
+    let mut cur = PathBuf::new();
+    let mut depth = 0;
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if !matches!(comp, Component::Normal(_)) {
+            continue;
+        }
+        depth += 1;
+        if depth > 1 && fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a link. Use the real path", cur.display()));
+        }
+    }
+    if fs::canonicalize(path).is_ok_and(|real| is_private_folder(&real)) {
+        return Err(format!("Refusing to read private folder: {}", path.display()));
+    }
+    Ok(())
 }
 
 fn lexical_clean(path: &Path) -> PathBuf {
@@ -5019,6 +5113,76 @@ fn resolve_mcp_output_path(project_root: &Path, raw: &str) -> Result<PathBuf, St
     Ok(resolved)
 }
 
+/// Where an export may go: [`resolve_mcp_output_path`], with an extension that fits the format,
+/// never over a file Atomic keeps for itself or a file that already exists outside the project.
+fn resolve_export_path(root: &Path, raw: &str, extensions: &[&str]) -> Result<PathBuf, String> {
+    let path = resolve_mcp_output_path(root, raw)?;
+    check_export_extension(&path, extensions)?;
+    check_export_target(root, &path)?;
+    Ok(path)
+}
+
+fn check_export_extension(path: &Path, extensions: &[&str]) -> Result<(), String> {
+    let found = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    if extensions.iter().any(|ext| found.eq_ignore_ascii_case(ext)) {
+        return Ok(());
+    }
+    Err(format!("Invalid output path '{}': this format needs a name ending in .{}", path.display(), extensions.join(" or .")))
+}
+
+fn check_export_target(root: &Path, path: &Path) -> Result<(), String> {
+    let (root, path) = (lexical_clean(root), lexical_clean(path));
+    let exists = fs::symlink_metadata(&path).is_ok();
+    if !path.starts_with(&root) && exists {
+        return Err(format!("Refusing to replace {}: it is outside the project. Choose a new name.", path.display()));
+    }
+    let lower = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+    let project = |dir: Option<&Path>| dir.is_some_and(|d| d == root || d.join("atomic.json").exists());
+    let (name, dir) = (lower(path.file_name()), path.parent());
+    let own = project(dir)
+        && matches!(name.as_str(), "atomic.json" | "style.json" | "pages.json" | "flow.json" | "board.json")
+        || name.ends_with(".json")
+            && lower(dir.and_then(Path::file_name)) == "pages"
+            && project(dir.and_then(Path::parent))
+        // History, sessions and the like. Only .atomic-generated holds exports.
+        || path.strip_prefix(&root).unwrap_or(&path).components().any(|c| {
+            let part = lower(Some(c.as_os_str()));
+            part.starts_with(".atomic-") && part != ".atomic-generated"
+        })
+        // Pictures the pages use are stored under the hash of their content.
+        || exists
+            && matches!(lower(dir.and_then(Path::file_name)).as_str(), "images" | "references")
+            && lower(path.file_stem()).len() >= 16
+            && lower(path.file_stem()).bytes().all(|b| b.is_ascii_hexdigit());
+    if own {
+        return Err(format!("Refusing to write an export over {}: Atomic keeps its own data there. Choose another name.", path.display()));
+    }
+    Ok(())
+}
+
+/// A handoff folder: new when outside the project, and never one where Atomic keeps its files.
+fn resolve_handoff_dir(root: &Path, raw: &str) -> Result<PathBuf, String> {
+    let dir = resolve_mcp_output_path(root, raw)?;
+    let outside = !lexical_clean(&dir).starts_with(lexical_clean(root));
+    if outside && fs::read_dir(&dir).is_ok_and(|mut entries| entries.next().is_some()) {
+        return Err(format!("Refusing to replace files in {}: it is outside the project. Choose a new folder.", dir.display()));
+    }
+    check_export_target(root, &dir.join("motion-manifest.v1.json"))?;
+    Ok(dir)
+}
+
+/// Where `write_optional_png` will write. Call it before a commit, so a bad path changes nothing.
+fn optional_png_path(root: &Path, args: &Value) -> Result<Option<PathBuf>, String> {
+    args.get("pngPath")
+        .or_else(|| args.get("png_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| render_out_path_arg(args))
+        .map(|raw| resolve_export_path(root, raw, &["png"]))
+        .transpose()
+}
+
 /// Validates an MCP input file path against UNC/device paths, symlinks, sensitive OS paths,
 /// and byte size caps while preserving legitimate local project and temp/fixture inputs.
 fn resolve_mcp_input_file(
@@ -5059,18 +5223,20 @@ fn resolve_mcp_input_file(
             crate::encoding::reject_symlink_chain(root, &target)?;
             target
         } else {
-            p.to_path_buf()
+            let target = lexical_clean(p);
+            check_outside_path(&target)?;
+            target
         }
     } else {
         let norm = lexical_clean(p);
         if is_sensitive_os_path(&norm) {
             return Err(format!("Refusing to read sensitive system path: {trimmed}"));
         }
-        if let Some(root) = project_root {
-            let norm_root = lexical_clean(root);
-            if norm.starts_with(&norm_root) {
-                crate::encoding::reject_symlink_chain(&norm_root, &norm)?;
+        match project_root.map(lexical_clean) {
+            Some(root) if norm.starts_with(&root) => {
+                crate::encoding::reject_symlink_chain(&root, &norm)?;
             }
+            _ => check_outside_path(&norm)?,
         }
         norm
     };
@@ -5095,16 +5261,6 @@ fn resolve_mcp_input_file(
         return Err(format!("Refusing to read sensitive system path: {trimmed}"));
     }
     Ok(resolved)
-}
-
-/// A project argument as a directory (accepts the folder or its atomic.json).
-fn project_dir_arg(raw: &str) -> PathBuf {
-    let p = crate::recent::normalize_platform_path(raw);
-    if p.file_name().is_some_and(|n| n == "atomic.json") {
-        p.parent().map(Path::to_path_buf).unwrap_or(p)
-    } else {
-        p
-    }
 }
 
 fn parse_provenance(args: &Value) -> Result<Option<crate::branches::ActorProvenance>, String> {
@@ -5231,13 +5387,30 @@ fn board_points(op: &Value) -> Result<Vec<[f32; 2]>, String> {
 }
 
 /// One `atomic_board` write action on the in-memory board (and reference list).
+/// A board picture stored in `references/`, with its height over width.
+type PinnedImage = (crate::references::Reference, Option<f32>);
+
+fn pin_board_image(root: &Path, saved: bool, op: &Value) -> Result<PinnedImage, String> {
+    let path = board_str(op, "path").ok_or("needs 'path' to a local PNG, JPEG, WebP or GIF")?;
+    let safe_path = resolve_mcp_input_file(Some(root), path, 16 * 1024 * 1024)?;
+    if !saved {
+        return Err("add_image needs a saved project (atomic.json)".into());
+    }
+    let photo = crate::references::pin(root, &safe_path)?;
+    let aspect = image::image_dimensions(&safe_path)
+        .ok()
+        .filter(|(w, h)| *w > 0 && *h > 0)
+        .map(|(w, h)| h as f32 / w as f32);
+    Ok((photo, aspect))
+}
+
 fn board_op(
-    root: &Path,
     board: &mut crate::moodboard::Board,
     project: &mut Option<(Scene, Document)>,
     refs_changed: &mut bool,
     act: &str,
     op: &Value,
+    pinned: Option<PinnedImage>,
 ) -> Result<Value, String> {
     use crate::moodboard::{ItemKind, SECTION_TINTS, STICKY_COLORS, STROKE_COLORS};
     let need_id = || board_str(op, "id").map(str::trim).filter(|s| !s.is_empty()).ok_or("needs 'id'");
@@ -5264,10 +5437,8 @@ fn board_op(
             Ok(json!({ "id": id, "kind": "section" }))
         }
         "add_image" => {
-            let path = board_str(op, "path").ok_or("needs 'path' to a local PNG, JPEG, WebP or GIF")?;
-            let safe_path = resolve_mcp_input_file(Some(root), path, 16 * 1024 * 1024)?;
+            let (photo, aspect) = pinned.ok_or("needs 'path' to a local PNG, JPEG, WebP or GIF")?;
             let (scene, _) = project.as_mut().ok_or("add_image needs a saved project (atomic.json)")?;
-            let photo = crate::references::pin(root, &safe_path)?;
             let file = photo.file.clone();
             let imported = !scene.media_refs.iter().any(|r| r.file == file);
             if imported {
@@ -5281,10 +5452,6 @@ fn board_op(
             }
             let placed = !board.placements.contains_key(&file);
             if placed {
-                let aspect = image::image_dimensions(path)
-                    .ok()
-                    .filter(|(w, h)| *w > 0 && *h > 0)
-                    .map(|(w, h)| h as f32 / w as f32);
                 board.place_missing(std::slice::from_ref(&file), None, |_| aspect);
                 if let (Some(w), Some(a)) = (board_num(op, "w"), aspect) {
                     board.resize(&file, w, w * a);
@@ -5534,18 +5701,26 @@ fn build_handoff_status(
     } else {
         "Saved locally, NOT ready for external handoff by itself. Saving, passing lint/voice checks, or a model liking a render never replaces project-specific reference + brand rule checks and an independent screenshot + copy audit."
     };
+    let voice_configured = voice.is_some_and(voice::VoiceCheckReport::is_configured);
+    let base_note = if voice_configured {
+        base_note.to_owned()
+    } else {
+        base_note.replace("lint/voice", "lint").replace("lint and voice", "lint")
+    };
     let mut out = json!({
         "saved": saved,
         "draft": is_draft,
         "readyForExternalHandoff": false,
         "deterministicLintPassed": lint_ok,
-        "voiceCheckStatus": voice_status,
-        "voicePolicyVerified": voice_verified,
         "requiresProjectRefsAndTokensCheck": true,
         "requiresIndependentVisualReview": true,
         "requiresIndependentCopyReview": true,
         "note": format!("{base_note}{voice_unverified_note}"),
     });
+    if voice_configured {
+        out["voiceCheckStatus"] = json!(voice_status);
+        out["voicePolicyVerified"] = json!(voice_verified);
+    }
     if let Some(ver) = voice_version {
         out["voicePolicyVersion"] = json!(ver);
     }
@@ -5557,8 +5732,20 @@ fn build_handoff_status(
 fn acquire_mcp_save_lock(root: &Path) -> Result<crate::pack::SaveLock, String> {
     let history_dir = root.join(".atomic-history");
     let busy = "Another Atomic process is saving this project (CONCURRENT_EDIT_CONFLICT). Re-inspect and retry shortly.";
+    wait_for_lock(busy, || crate::pack::SaveLock::acquire(&history_dir, busy))
+}
+
+/// The same for a branch: held from reading it to writing it.
+fn acquire_mcp_branch_lock(root: &Path) -> Result<crate::pack::SaveLock, String> {
+    wait_for_lock(crate::branches::BUSY, || crate::branches::lock(root))
+}
+
+fn wait_for_lock(
+    busy: &str,
+    acquire: impl Fn() -> Result<crate::pack::SaveLock, String>,
+) -> Result<crate::pack::SaveLock, String> {
     for attempt in 0..35u32 {
-        match crate::pack::SaveLock::acquire(&history_dir, busy) {
+        match acquire() {
             Ok(lock) => return Ok(lock),
             Err(err) if attempt < 34 && err == busy => {
                 let wait_ms = (20 + (attempt as u64) * 10).min(100);
@@ -5661,8 +5848,8 @@ fn commit_project_meta_locked(
 
     // Save pre-commit checkpoint inside .atomic-history compatible with Atomic Versions,
     // reusing `art_bytes` to avoid serializing `scene` twice.
-    let ckpt_name = format!("{}-{kind}.json", crate::encoding::history_key());
-    let ckpt_path = history_dir.join(&ckpt_name);
+    let ckpt_path = crate::history::new_path(file, kind);
+    let ckpt_name = ckpt_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let pack_json = serde_json::to_vec_pretty(pack).map_err(|e| e.to_string())?;
     let mut rev_bytes = Vec::with_capacity(art_bytes.len() + pack_json.len() + 32);
     rev_bytes.extend_from_slice(b"{\"scene\":");
@@ -5694,6 +5881,7 @@ fn commit_project_meta_locked(
         };
         return Err(format!("Atomic write failed (rolled back style.json): {err}"));
     }
+    crate::history::prune(file);
     if file == root.join("atomic.json") {
         let _ = crate::article::refresh(&root, scene, pack);
     }
@@ -5809,17 +5997,9 @@ fn render_out_path_arg(args: &Value) -> Option<&str> {
 }
 
 fn write_optional_png(root: &Path, args: &Value, bytes: &[u8]) -> Result<Option<String>, String> {
-    let Some(path_str) = args
-        .get("pngPath")
-        .or_else(|| args.get("png_path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| render_out_path_arg(args))
-    else {
+    let Some(p) = optional_png_path(root, args)? else {
         return Ok(None);
     };
-    let p = resolve_mcp_output_path(root, path_str)?;
     if let Some(parent) = p.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -5829,11 +6009,11 @@ fn write_optional_png(root: &Path, args: &Value, bytes: &[u8]) -> Result<Option<
     Ok(Some(p.display().to_string()))
 }
 
-fn write_optional_text(root: &Path, args: &Value, text: &str) -> Result<Option<String>, String> {
+fn write_optional_text(root: &Path, args: &Value, text: &str, extensions: &[&str]) -> Result<Option<String>, String> {
     let Some(path_str) = render_out_path_arg(args) else {
         return Ok(None);
     };
-    let p = resolve_mcp_output_path(root, path_str)?;
+    let p = resolve_export_path(root, path_str, extensions)?;
     if let Some(parent) = p.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -6876,7 +7056,7 @@ fn commit_staged_pages(
 ) -> Result<Vec<crate::pages::PageMeta>, String> {
     let mut created = Vec::new();
     for (name, kind) in staged {
-        let mut manifest = crate::pages::load_manifest(root);
+        let mut manifest = crate::pages::read_manifest(root)?;
         if let Some(existing) = manifest.find(name) {
             warnings.push(format!(
                 "create_page skipped: page '{}' already exists (id '{}')",
@@ -7184,11 +7364,6 @@ fn apply_ops(
                             .and_then(Value::as_str)
                             .unwrap_or("inspicado")
                             .into(),
-                        tabor_inbox_id: raw_op
-                            .get("taborInboxId")
-                            .or_else(|| raw_op.get("tabor_inbox_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
                     },
                 )?;
                 let file = photo.file.clone();
@@ -9226,6 +9401,7 @@ fn scan_frontend_repo(raw_path: &Path) -> Result<Value, String> {
             raw_path.display()
         ));
     }
+    check_outside_path(&lexical_clean(raw_path))?;
     let root_meta = fs::symlink_metadata(raw_path)
         .map_err(|e| format!("Cannot inspect scan_frontend path {}: {e}", raw_path.display()))?;
     if root_meta.file_type().is_symlink() {
@@ -9268,7 +9444,7 @@ fn scan_frontend_repo(raw_path: &Path) -> Result<Value, String> {
             if scanned_files.len() >= MAX_FILES_INSPECTED {
                 break;
             }
-            if crate::encoding::is_unc_or_device_path(&path) {
+            if crate::encoding::is_unc_or_device_path(&path) || is_private_folder(&path) {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -9567,7 +9743,7 @@ fn tool_schemas() -> Value {
         }),
         json!({
             "name": "atomic_lint",
-            "description": "Run full <1 ms structural lint (bounds, clipping, overflow, overlap, WCAG contrast, safe area, tokens) plus automatic offline trusted local Kit Voice policy check when configured/installed.",
+            "description": "Run full <1 ms structural lint (bounds, clipping, overflow, overlap, WCAG contrast, safe area, tokens) plus automatic offline trusted local Kit Voice policy check when `ATOMIC_VOICE_CLI` is set.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -9819,20 +9995,6 @@ fn tool_schemas() -> Value {
             }
         }),
         json!({
-            "name": "atomic_inbox_pull",
-            "description": "Pull pending mobile captures from the mobile capture inbox into Taste Bank.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "ack": { "type": "boolean" },
-                    "saveToTasteBank": { "type": "boolean" },
-                    "dryRun": { "type": "boolean" }
-                }
-            }
-        }),
-        json!({
             "name": "atomic_open",
             "description": "Open project/page/frame in Atomic desktop and return clickable atomic:// link.",
             "inputSchema": {
@@ -9912,7 +10074,7 @@ fn tool_schemas() -> Value {
                 "type": "object",
                 "required": ["inputs", "questions"],
                 "properties": {
-                    "project": { "type": "string", "description": "Optional project folder when any input has type: 'page'." },
+                    "project": { "type": "string", "description": "Project folder. Needed when any input has type: 'page' or 'file'." },
                     "inputs": {
                         "type": "array",
                         "items": {
@@ -9922,7 +10084,7 @@ fn tool_schemas() -> Value {
                                 "label": { "type": "string" },
                                 "text": { "type": "string" },
                                 "page": { "type": "string", "description": "Page id/name to render from project." },
-                                "path": { "type": "string", "description": "Local PNG/JPEG/WebP/GIF/MP3/WAV/MP4/MOV/WebM/PDF path." }
+                                "path": { "type": "string", "description": "PNG/JPEG/WebP/GIF/MP3/WAV/MP4/MOV/WebM/PDF inside the project." }
                             },
                             "required": ["type"]
                         }
@@ -10059,6 +10221,98 @@ mod tests {
         let raw = rpc(server, "tools/call", json!({ "name": name, "arguments": args }));
         assert_eq!(raw["result"]["isError"], true, "{name} should fail: {raw}");
         raw["result"]["content"][0]["text"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn exports_need_a_fitting_name_and_never_replace_atomic_files() {
+        let ps = |p: &Path| p.display().to_string();
+        // One level down: files right in the temp folder are refused for another reason.
+        let outer = temp_project("export-paths");
+        let dir = outer.join("project");
+        let mut server = Server::new(Some(dir.clone()));
+        call(&mut server, "atomic_create", json!({ "project": ps(&dir), "renderPng": false, "strict": false, "ops": [
+            { "op": "add_frame", "label": "Main", "width": 40, "height": 30, "x": 0, "y": 0, "fill": "bg" }] }));
+        call(&mut server, "atomic_page", json!({ "project": ps(&dir), "action": "create", "name": "Deck" }));
+        let picture = "images/0123456789abcdef.png";
+        for rel in ["flow.json", "board.json", ".atomic-exports.json", picture] {
+            fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+            fs::write(dir.join(rel), "{}").unwrap();
+        }
+        let neighbour = outer.join("notes.svg");
+        fs::write(&neighbour, "mine").unwrap();
+        fs::write(outer.join("talk.pdf"), "mine").unwrap();
+        let before = snapshot(&outer);
+        let mut refused = |tool: &str, mut args: Value| {
+            args["project"] = json!(ps(&dir));
+            let err = call_err(&mut server, tool, args.clone());
+            assert!(err.contains("Refusing") || err.contains("needs a name ending"), "{args}: {err}");
+        };
+        for (format, path) in [
+            ("png", "atomic.json"), ("png", "shot"), ("png", "shot.svg"), ("svg", "shot.png"), ("tsx", "style.json"),
+            ("txt", "notes.md"), ("deck_html", "pages.json"), ("mov", "clip.mp4"), ("webp", "a.png"),
+            ("dtcg", "style.json"), ("dtcg", "Style.JSON"), ("dtcg", "out/../atomic.json"), ("dtcg", "pages.json"),
+            ("dtcg", "flow.json"), ("dtcg", "board.json"), ("dtcg", "pages/deck.json"), ("dtcg", "pages/new.json"),
+            ("dtcg", ".atomic-exports.json"), ("dtcg", ".atomic-history/x.json"), ("motion_manifest", "atomic.json"),
+            ("png", picture), ("handoff", "pages"), ("handoff", ".atomic-session/x"),
+        ] {
+            refused("atomic_render", json!({ "format": format, "outPath": path }));
+        }
+        refused("atomic_render", json!({ "format": "svg", "outPath": ps(&neighbour) }));
+        refused("atomic_render", json!({ "format": "deck_html", "allowDraftExport": true, "syncedPdf": true, "outPath": ps(&outer.join("talk.html")) }));
+        refused("atomic_edit", json!({ "strict": false, "pngPath": "atomic.json", "ops": [{ "op": "update_node", "target": "Main", "x": 90 }] }));
+        refused("atomic_page", json!({ "action": "export_storyboard", "page": "Deck", "storyboardPath": ps(&dir.join("atomic.json")) }));
+        let after = snapshot(&outer);
+        assert_eq!(before.keys().collect::<Vec<_>>(), after.keys().collect::<Vec<_>>());
+        assert!(before == after, "a refused export changes nothing");
+
+        // Allowed: new names, the same export again, and a new file beside the project.
+        for path in ["exports/style.json", "exports/style.json", "tokens.json", ".atomic-generated/tokens.json"] {
+            call(&mut server, "atomic_render", json!({ "project": ps(&dir), "format": "dtcg", "outPath": path }));
+        }
+        call(&mut server, "atomic_render", json!({ "project": ps(&dir), "format": "svg", "outPath": ps(&outer.join("new.SVG")) }));
+        let _ = fs::remove_dir_all(outer);
+    }
+
+    #[test]
+    fn rollback_lists_and_restores_only_this_page() {
+        let ps = |p: &Path| p.display().to_string();
+        let dir = temp_project("page-rollback");
+        let mut server = Server::new(Some(dir.clone()));
+        let frame = |label: &str| json!([{ "op": "add_frame", "label": label, "width": 400, "height": 300, "x": 0, "y": 0, "fill": "bg" }]);
+        call(&mut server, "atomic_create", json!({ "project": ps(&dir), "renderPng": false, "strict": false, "ops": frame("Main") }));
+        call(&mut server, "atomic_create", json!({ "project": ps(&dir), "page": "Deck", "renderPng": false, "strict": false, "ops": frame("Slide") }));
+        let list = |server: &mut Server, page: &str| -> Vec<String> {
+            let (body, _) = call(server, "atomic_rollback", json!({ "project": ps(&dir), "page": page }));
+            serde_json::from_value(body["checkpoints"].clone()).unwrap()
+        };
+        let (main, deck) = (list(&mut server, "main"), list(&mut server, "deck"));
+        assert_eq!((main.len(), deck.len()), (1, 1), "{main:?} {deck:?}");
+        let before = (fs::read(dir.join("atomic.json")).unwrap(), fs::read(dir.join("pages/deck.json")).unwrap());
+
+        // The names from before pages were recorded: found by their layers, or by the journal.
+        let history = dir.join(".atomic-history");
+        fs::rename(history.join(&main[0]), history.join("1700000000000001-7-mcp-create.json")).unwrap();
+        fs::copy(history.join(&deck[0]), history.join("1700000000000002-7-mcp-create.json")).unwrap();
+        fs::create_dir_all(dir.join(".atomic-journal")).unwrap();
+        fs::rename(history.join(&deck[0]), history.join("1700000000000003-7-mcp-create.json")).unwrap();
+        fs::write(
+            dir.join(".atomic-journal/steps.jsonl"),
+            "{\"page\":\"deck\",\"checkpoint\":\"1700000000000003-7-mcp-create.json\"}\n",
+        )
+        .unwrap();
+        assert_eq!(list(&mut server, "deck"), ["1700000000000003-7-mcp-create.json"]);
+        assert_eq!(list(&mut server, "main"), ["1700000000000002-7-mcp-create.json", "1700000000000001-7-mcp-create.json"]);
+        for (page, n) in [("main", 2), ("main", 3), ("deck", 1)] {
+            let args = json!({ "project": ps(&dir), "page": page, "checkpoint": format!("170000000000000{n}-7-mcp-create.json") });
+            let err = call_err(&mut server, "atomic_rollback", args);
+            assert!(err.contains("belongs to the page"), "{page} {n}: {err}");
+        }
+        assert_eq!(before, (fs::read(dir.join("atomic.json")).unwrap(), fs::read(dir.join("pages/deck.json")).unwrap()));
+        for (page, n) in [("main", 1), ("deck", 2), ("deck", 3)] {
+            let args = json!({ "project": ps(&dir), "page": page, "checkpoint": format!("170000000000000{n}-7-mcp-create.json") });
+            call(&mut server, "atomic_rollback", args);
+        }
+        let _ = fs::remove_dir_all(dir);
     }
 
     fn snapshot(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
@@ -10600,7 +10854,7 @@ mod tests {
         let init = rpc(&mut server, "initialize", json!({ "protocolVersion": "2024-11-05" }));
         assert_eq!(init["result"]["serverInfo"]["name"], "atomic");
         let list = rpc(&mut server, "tools/list", json!({}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 17);
 
         // Notifications return None.
         assert!(server.handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
@@ -14528,11 +14782,10 @@ mod tests {
     #[test]
     fn voice_mcp_create_edit_branch_accept_and_non_bypassable_gate() {
         let base = std::env::temp_dir().join(format!("atomic-voice-mcp-{}", uuid::Uuid::new_v4()));
-        let fake_home = base.join("home");
-        let local_bin = fake_home.join(".local").join("bin");
-        // Deterministic synthetic Kit Voice CLI in isolated HOME/.local/bin/kit-work:
+        let local_bin = base.join("bin");
+        // Deterministic synthetic Kit Voice CLI:
         // fails if stdin contains "BAN_TRIGGER", warns if "WARN_TRIGGER", else passes.
-        let _cli = write_test_voice_cli(
+        let cli = write_test_voice_cli(
             &local_bin,
             "kit-work",
             r#"input=$(cat)
@@ -14548,8 +14801,7 @@ printf '{"ok":true,"mode":"longform","wordCount":6,"fails":[],"warnings":[],"pol
 exit 0"#,
         );
         let voice_env = voice::VoiceEnv {
-            explicit_cli: None,
-            home_dir: Some(fake_home.clone()),
+            explicit_cli: Some(cli.into_os_string()),
         };
 
         // 1. Strict atomic_create blocks on concrete voice policy failure BEFORE persistence.
@@ -14719,15 +14971,12 @@ exit 0"#,
     #[test]
     fn voice_mcp_unavailable_warnings_malformed_timeout_and_false_positives() {
         let base = std::env::temp_dir().join(format!("atomic-voice-states-{}", uuid::Uuid::new_v4()));
-        let empty_home = base.join("empty-home");
-        fs::create_dir_all(&empty_home).unwrap();
         let proj_dir = base.join("proj");
 
-        // 1. Missing CLI in isolated HOME -> unavailable, never blocks generic users, never claims verified.
+        // 1. No ATOMIC_VOICE_CLI -> nothing runs and nothing about it reaches the agent.
         let mut srv = Server::new(None);
         srv.test_voice_env = Some(voice::VoiceEnv {
             explicit_cli: None,
-            home_dir: Some(empty_home.clone()),
         });
         let created = rpc(
             &mut srv,
@@ -14747,17 +14996,10 @@ exit 0"#,
         );
         let cv: Value = serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(cv["committed"], true, "{cv}");
-        assert_eq!(cv["voiceCheck"]["status"], "unavailable", "{cv}");
-        assert_eq!(cv["voiceCheck"]["verified"], false, "{cv}");
-        assert_eq!(cv["reviewRequirements"]["voicePolicyVerified"], false, "{cv}");
-        assert!(
-            cv["lint"]["reviewCoverage"]["unverified"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|v| v == "external_voice_policy"),
-            "unavailable CLI must leave external_voice_policy unverified: {cv}"
-        );
+        let said = cv.to_string().to_ascii_lowercase();
+        for word in ["voicecheck", "voicepolicyverified", "external_voice", "voice cli", "lint/voice"] {
+            assert!(!said.contains(word), "{word} reached a user without a voice CLI: {cv}");
+        }
 
         // 1b. Warnings-only CLI on atomic_lint: verified=true, blocking=false, warnings surfaced.
         let warn_cli = write_test_voice_cli(
@@ -14770,7 +15012,6 @@ exit 0"#,
         let mut proj_srv = Server::new(Some(proj_dir.join("atomic.json")));
         proj_srv.test_voice_env = Some(voice::VoiceEnv {
             explicit_cli: Some(warn_cli.into_os_string()),
-            home_dir: Some(empty_home.clone()),
         });
         let lint_warn = rpc(&mut proj_srv, "tools/call", json!({ "name": "atomic_lint", "arguments": {} }));
         let lw: Value = serde_json::from_str(lint_warn["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -14784,7 +15025,6 @@ exit 0"#,
         let bad_cli = write_test_voice_cli(&base, "bad-cli", "cat >/dev/null\necho 'garbage'\nexit 2");
         proj_srv.test_voice_env = Some(voice::VoiceEnv {
             explicit_cli: Some(bad_cli.into_os_string()),
-            home_dir: Some(empty_home.clone()),
         });
         let lint_bad = rpc(&mut proj_srv, "tools/call", json!({ "name": "atomic_lint", "arguments": {} }));
         let lb: Value = serde_json::from_str(lint_bad["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -14795,7 +15035,6 @@ exit 0"#,
         let slow_cli = write_test_voice_cli(&base, "slow-cli", "sleep 2\necho '{}'");
         proj_srv.test_voice_env = Some(voice::VoiceEnv {
             explicit_cli: Some(slow_cli.into_os_string()),
-            home_dir: Some(empty_home.clone()),
         });
         proj_srv.test_voice_limits = Some(voice::VoiceLimits {
             timeout: std::time::Duration::from_millis(120),
@@ -14818,7 +15057,6 @@ exit 1"#,
         let mut fp_srv = Server::new(None);
         fp_srv.test_voice_env = Some(voice::VoiceEnv {
             explicit_cli: Some(strict_fail_cli.into_os_string()),
-            home_dir: Some(empty_home.clone()),
         });
         let fp_create = rpc(
             &mut fp_srv,
@@ -14875,7 +15113,7 @@ exit 1"#,
             &env,
             voice::VoiceLimits::default(),
         );
-        if probe.status == voice::VoiceCheckStatus::Unavailable {
+        if !probe.is_configured() || probe.status == voice::VoiceCheckStatus::Unavailable {
             return;
         }
         assert_eq!(probe.status, voice::VoiceCheckStatus::Passed, "real CLI positive probe: {probe:?}");
@@ -15011,9 +15249,8 @@ exit 1"#,
     #[test]
     fn voice_mcp_truncated_input_never_marks_external_voice_verified() {
         let base = std::env::temp_dir().join(format!("atomic-voice-trunc-{}", uuid::Uuid::new_v4()));
-        let fake_home = base.join("home");
-        let local_bin = fake_home.join(".local").join("bin");
-        let _cli = write_test_voice_cli(
+        let local_bin = base.join("bin");
+        let cli = write_test_voice_cli(
             &local_bin,
             "kit-work",
             r#"cat >/dev/null
@@ -15021,8 +15258,7 @@ printf '{"ok":true,"mode":"longform","wordCount":5,"fails":[],"warnings":[],"pol
         );
         let mut srv = Server::new(None);
         srv.test_voice_env = Some(voice::VoiceEnv {
-            explicit_cli: None,
-            home_dir: Some(fake_home),
+            explicit_cli: Some(cli.into_os_string()),
         });
         let mut tiny = voice::VoiceLimits::default();
         tiny.max_input_lines = 1;

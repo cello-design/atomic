@@ -105,6 +105,35 @@ pub struct UpdateStatus {
 }
 
 impl UpdateStatus {
+    /// True when a newer build is already on this computer, so a restart is enough.
+    pub fn ready_to_restart(&self) -> bool {
+        self.executable.is_some()
+            || matches!(
+                self.phase,
+                UpdatePhase::Downloaded | UpdatePhase::Countdown | UpdatePhase::Installing
+            )
+            || self
+                .machines
+                .iter()
+                .any(|m| m.is_local && m.status == MachineUpdateStatus::ReadyToRestart)
+    }
+
+    /// The page a person downloads this release from. Status files written by 0.1.1 can hold a
+    /// direct link to any asset, so only a release page on GitHub is trusted.
+    pub fn download_page(&self) -> String {
+        self.release_url
+            .as_deref()
+            .filter(|u| {
+                u.starts_with("https://github.com/")
+                    && u.contains("/releases/tag/")
+                    && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+            })
+            .map_or_else(
+                || format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/latest"),
+                str::to_owned,
+            )
+    }
+
     /// True when the quiet capsule pill should be visible (strictly hidden when up-to-date).
     pub fn should_show_capsule(&self) -> bool {
         if matches!(
@@ -212,12 +241,14 @@ impl UpdateStatus {
             }
             return *self != before;
         }
-        let staged_matches = build_versions_match(&self.downloaded_version, running)
-            || build_versions_match(&self.available_version, running);
+        let matches_running =
+            |v: &str| build_versions_match(v, running) || release_is_installed(v, APP_VERSION);
+        let staged_matches =
+            matches_running(&self.downloaded_version) || matches_running(&self.available_version);
         for m in &mut self.machines {
             if m.is_local {
                 m.current_version = running.to_owned();
-                let target_matches = build_versions_match(&m.target_version, running)
+                let target_matches = matches_running(&m.target_version)
                     || (m.target_version.trim().is_empty() && staged_matches);
                 if target_matches && m.status != MachineUpdateStatus::UpToDate {
                     m.status = MachineUpdateStatus::UpToDate;
@@ -228,7 +259,7 @@ impl UpdateStatus {
         let local_target_matches = self
             .machines
             .iter()
-            .any(|m| m.is_local && build_versions_match(&m.target_version, running));
+            .any(|m| m.is_local && matches_running(&m.target_version));
         if (staged_matches || local_target_matches)
             && self.pending_machine_count() == 0
             && self.phase != UpdatePhase::UpToDate
@@ -252,6 +283,20 @@ pub(crate) fn build_versions_match(version: &str, running_sha: &str) -> bool {
         return false;
     }
     a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// True when `version` is a release tag (such as `v0.1.2`) that `running` already includes.
+fn release_is_installed(version: &str, running: &str) -> bool {
+    version.contains('.')
+        && is_newer_semver(version, "0.0.0")
+        && !is_newer_semver(version, running)
+}
+
+/// Only installers and archives count as a download, never checksums or signatures.
+fn is_download_asset(name: &str) -> bool {
+    [".dmg", ".zip", ".exe", ".msi", ".tar.gz", ".appimage", ".deb"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
 }
 
 /// Fast O(1) stat key for `update-status.json` so running windows detect newly staged updates
@@ -366,7 +411,7 @@ pub(crate) fn spawn_remote_update(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut proc = if cfg!(windows) {
-            let mut c = std::process::Command::new("cmd");
+            let mut c = crate::encoding::quiet_command("cmd");
             c.args(["/C", &cmd_str]);
             c
         } else {
@@ -473,6 +518,7 @@ pub(crate) fn parse_github_release_json(
             let dl = a.get("browser_download_url").and_then(|v| v.as_str());
             if let Some(u) = dl
                 && u.starts_with("https://")
+                && is_download_asset(&name)
                 && (name.contains(platform_hint)
                     || (cfg!(target_os = "macos") && (name.ends_with(".dmg") || name.ends_with(".zip") && name.contains("arm64")))
                     || (cfg!(windows) && (name.ends_with(".exe") || name.ends_with(".msi"))))
@@ -516,7 +562,7 @@ pub(crate) fn parse_github_release_json(
         }],
         executable: None,
         remote_command: None,
-        release_url: asset_url.or(html_url),
+        release_url: html_url.or(asset_url),
         message: if newer {
             Some(format!("Release {tag} is available on GitHub Releases."))
         } else {
@@ -551,7 +597,7 @@ pub(crate) fn spawn_github_release_check(repo: Option<&str>) -> ReleaseCheckJob 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let url = format!("https://api.github.com/repos/{repo_slug}/releases/latest");
-        let out = std::process::Command::new("curl")
+        let out = crate::encoding::quiet_command("curl")
             .args([
                 "-fsSL",
                 "--proto",
@@ -591,6 +637,20 @@ pub(crate) fn spawn_github_release_check(repo: Option<&str>) -> ReleaseCheckJob 
     ReleaseCheckJob { rx }
 }
 
+/// The file that starts Atomic again. Inside an AppImage the running program sits in a mount that
+/// goes away when this process ends, so the AppImage itself has to be started instead.
+pub(crate) fn app_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    Ok(outer_app(exe, |k| std::env::var_os(k).map(PathBuf::from)))
+}
+
+fn outer_app(exe: PathBuf, env: impl Fn(&str) -> Option<PathBuf>) -> PathBuf {
+    match (env("APPIMAGE"), env("APPDIR")) {
+        (Some(image), Some(dir)) if image.is_absolute() && dir.is_absolute() && exe.starts_with(&dir) => image,
+        _ => exe,
+    }
+}
+
 /// Spawns the updated local Atomic executable passing the current project path so the user
 /// lands right back in their active canvas after restart.
 pub(crate) fn relaunch_local(
@@ -616,7 +676,7 @@ pub(crate) fn relaunch_local(
             }
             p.clone()
         }
-        None => std::env::current_exe().map_err(|e| format!("Cannot locate Atomic binary: {e}"))?,
+        None => app_exe().map_err(|e| format!("Cannot locate Atomic binary: {e}"))?,
     };
     let mut cmd = std::process::Command::new(&exe);
     if let Some(file) = active_file
@@ -634,6 +694,21 @@ pub(crate) fn relaunch_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_appimage_restarts_itself_and_not_its_mounted_program() {
+        let env = |k: &str| match k {
+            "APPIMAGE" => Some(PathBuf::from("/home/me/Atomic.AppImage")),
+            _ => Some(PathBuf::from("/tmp/.mount_Atomic")),
+        };
+        let inside = PathBuf::from("/tmp/.mount_Atomic/usr/bin/atomic");
+        assert_eq!(outer_app(inside.clone(), env), PathBuf::from("/home/me/Atomic.AppImage"));
+        assert_eq!(outer_app(inside.clone(), |_| None), inside);
+        // Another AppImage, such as a terminal, passes its own variables on to what it starts.
+        let own = PathBuf::from("/opt/atomic/bin/atomic");
+        assert_eq!(outer_app(own.clone(), env), own);
+    }
 
     #[test]
     fn update_machine_capsule_and_normalization_match_t3_behavior() {
@@ -704,6 +779,41 @@ mod tests {
         let same = parse_github_release_json(sample, "0.2.0").unwrap();
         assert_eq!(same.phase, UpdatePhase::UpToDate);
         assert!(!same.should_show_capsule());
+    }
+
+    #[test]
+    fn github_release_offers_its_page_and_never_a_checksum_file() {
+        let sample = r###"{
+            "tag_name": "v9.0.0",
+            "html_url": "https://github.com/cello-design/atomic/releases/tag/v9.0.0",
+            "assets": [
+                {"name": "Atomic-macos-windows-linux.zip.sha256", "browser_download_url": "https://github.com/x/sums"},
+                {"name": "Atomic-macos-windows-linux.zip", "browser_download_url": "https://github.com/x/app.zip"}
+            ]
+        }"###;
+        let mut parsed = parse_github_release_json(sample, "0.1.0").unwrap();
+        assert_eq!(parsed.machines[0].detail.as_deref(), Some("https://github.com/x/app.zip"));
+        assert_eq!(parsed.download_page(), "https://github.com/cello-design/atomic/releases/tag/v9.0.0");
+        assert!(!parsed.ready_to_restart());
+        parsed.release_url = Some("https://github.com/x/sums".into());
+        assert_eq!(parsed.download_page(), "https://github.com/cello-design/atomic/releases/latest");
+        parsed.phase = UpdatePhase::Downloaded;
+        assert!(parsed.ready_to_restart(), "an in-place install only needs a restart");
+    }
+
+    #[test]
+    fn update_notice_clears_once_the_released_version_runs() {
+        let saved = |tag: &str| {
+            let body = format!(r#"{{"tag_name":"{tag}"}}"#);
+            serde_json::to_vec(&parse_github_release_json(&body, "0.0.1").unwrap()).unwrap()
+        };
+        let (now, changed) =
+            parse_and_reconcile(&saved(&format!("v{APP_VERSION}")), "d1af0e7").unwrap();
+        assert!(changed);
+        assert_eq!(now.phase, UpdatePhase::UpToDate);
+        assert!(!now.should_show_capsule());
+        let (later, _) = parse_and_reconcile(&saved("v999.0.0"), "d1af0e7").unwrap();
+        assert!(later.should_show_capsule());
     }
 
     #[test]

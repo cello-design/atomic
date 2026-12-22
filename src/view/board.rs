@@ -107,21 +107,21 @@ fn start_curate_search(s: &mut State, source: u8) {
     let (tx_ch, rx_ch) = channel();
     s.editor.curate_search_job = Some(rx_ch);
     s.status = match source {
-        1 => "Searching local Taste Bank…".into(),
-        2 => format!("Searching Inspicado for '{query}'…"),
-        3 => format!("Searching Are.na for '{query}'…"),
-        4 => format!("Searching Wikimedia Commons for '{query}'…"),
-        5 => format!("Searching 1,001 GLSL Studies (MIT) for '{query}'…"),
+        0 => "Searching local Taste Bank…".into(),
+        1 => format!("Searching Inspicado for '{query}'…"),
+        2 => format!("Searching Are.na for '{query}'…"),
+        3 => format!("Searching Wikimedia Commons for '{query}'…"),
+        4 => format!("Searching 1,001 GLSL Studies (MIT) for '{query}'…"),
         _ => format!("Searching for '{query}'…"),
     };
     s.tone = Tone::Quiet;
     std::thread::spawn(move || {
         let res = match source {
-            1 => Ok(crate::inspiration::search_taste_bank(&root, &query, 12)),
-            2 => crate::inspiration::search_inspicado(&root, &query, "", 12),
-            3 => crate::inspiration::search_arena(&query, 10),
-            4 => crate::inspiration::search_wikimedia(&query, 10),
-            5 => Ok(crate::inspiration::search_glsl_studies(&query, 16)),
+            0 => Ok(crate::inspiration::search_taste_bank(&root, &query, 12)),
+            1 => crate::inspiration::search_inspicado(&root, &query, "", 12),
+            2 => crate::inspiration::search_arena(&query, 10),
+            3 => crate::inspiration::search_wikimedia(&query, 10),
+            4 => Ok(crate::inspiration::search_glsl_studies(&query, 16)),
             _ => Ok(Vec::new()),
         };
         let _ = tx_ch.send(res);
@@ -221,28 +221,18 @@ fn start_curate_fetch(s: &mut State, source: u8) {
         return;
     };
     let query = s.editor.curate_input.text.trim().to_owned();
-    let existing = s.editor.scene.media_refs.clone();
     let default_basis = s.editor.sourcing_prefs.default_use_basis.clone();
     let project_ref = s.pack().name.clone();
     let (tx_ch, rx_ch) = channel();
     s.editor.curate_job = Some(rx_ch);
     s.status = match source {
-        0 => "Pulling Tabor Mobile Capture Inbox…".into(),
-        3 => format!("Pulling Are.na channel '{query}'…"),
+        2 => format!("Pulling Are.na channel '{query}'…"),
         _ => "Importing HTTPS reference image…".into(),
     };
     s.tone = Tone::Quiet;
     std::thread::spawn(move || {
         let res = match source {
-            0 => crate::inspiration::pull_tabor_inbox(&root, &existing).map(|(items, acked)| {
-                let msg = if items.is_empty() {
-                    "Tabor inbox is up to date".to_owned()
-                } else {
-                    format!("Pulled {} from Tabor inbox ({acked} acked)", items.len())
-                };
-                (items, msg)
-            }),
-            3 => crate::inspiration::pull_arena_channel(&root, &query, 8)
+            2 => crate::inspiration::pull_arena_channel(&root, &query, 8)
                 .map(|items| (items, format!("Curated from Are.na '{query}'"))),
             _ => crate::inspiration::import_image_url(
                 &root,
@@ -311,13 +301,10 @@ fn drop_on_canvas(s: &mut State, idx: usize) {
 }
 
 pub(super) fn pin(s: &mut State) {
-    let Some(files) = rfd::FileDialog::new()
+    let dialog = rfd::FileDialog::new()
         .set_title("Add reference images")
-        .add_filter("Pictures", &["jpg", "jpeg", "png", "webp"])
-        .select_files()
-    else {
-        return;
-    };
+        .add_filter("Pictures", &["jpg", "jpeg", "png", "webp"]);
+    crate::headless::ask(s, dialog, |d| d.select_files(), move |s, files| {
     let e = &mut s.editor;
     let mut photos = e.scene.media_refs.clone();
     let mut failure = None;
@@ -351,6 +338,7 @@ pub(super) fn pin(s: &mut State) {
         s.status = err;
         s.tone = Tone::Bad
     }
+    });
 }
 fn frame(s: &State) -> Option<crate::scene::Id> {
     let e = &s.editor;
@@ -453,6 +441,8 @@ enum Gesture {
 
 enum Undo {
     Board(Board),
+    /// The board before a change someone else saved landed.
+    Outside(Board),
     /// A scene change (reference added or removed); `Some` also restores the board as it was.
     Scene(Option<Board>),
 }
@@ -461,8 +451,14 @@ enum Undo {
 #[derive(Default)]
 pub(in crate::view) struct Canvas {
     pub(in crate::view) doc: Option<Board>,
+    /// `board.json` as last read or written here. `doc` differs from it only by unsaved edits.
+    base: Board,
+    /// What the last save wrote when it couldn't get the lock.
+    unlocked: Option<Board>,
     root: Option<PathBuf>,
     error: Option<String>,
+    /// `board.json` could not be read, so `doc` is a stand-in that nobody has edited yet.
+    damaged: bool,
     pan: [f32; 2],
     zoom: f32,
     viewport: [f32; 2],
@@ -539,12 +535,80 @@ impl Canvas {
             self.undo.remove(0);
         }
     }
-    fn persist(&mut self) {
-        if let (Some(root), Some(doc)) = (&self.root, &self.doc) {
-            self.error = moodboard::save(root, doc).err();
-            self.disk_stamp = disk_stamp(root);
-        }
+    /// Saves the board, with whatever others saved since it was last read. `placed` are pictures
+    /// the app put down itself. When something did land, returns the board both sides started
+    /// from and the other side's board.
+    fn persist(&mut self, placed: &[String]) -> Option<(Board, Board)> {
         self.bump();
+        let (root, doc) = (self.root.as_ref()?, self.doc.as_ref()?);
+        // An agent reads and writes the board under this lock. After half a second the edit is
+        // saved anyway, so it is never dropped.
+        let lock = crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy").ok();
+        // Nobody wrote over the last save without the lock, so it counts after all.
+        if let Some(wrote) = self.unlocked.take_if(|_| lock.is_some())
+            && moodboard::load(root).is_ok_and(|disk| disk == wrote)
+        {
+            self.base = wrote;
+        }
+        let saved = match moodboard::save_over(root, &self.base, doc, placed) {
+            Ok(saved) => saved,
+            Err(err) => {
+                self.error = Some(err);
+                return None;
+            }
+        };
+        self.disk_stamp = disk_stamp(root);
+        self.error = saved.clash.then(|| {
+            "Yours was kept. Copy in .atomic-history/conflicts. An item you changed was also changed outside this window.".into()
+        });
+        let repaired = std::mem::take(&mut self.damaged);
+        // Without the lock an agent may still write over this save. Keeping the older base lets
+        // the next reload merge the two.
+        self.unlocked = lock.is_none().then(|| saved.board.clone());
+        let base = match (&lock, &saved.theirs) {
+            (Some(_), _) => saved.board.clone(),
+            (None, Some(theirs)) => theirs.clone(),
+            (None, None) => self.base.clone(),
+        };
+        let started = std::mem::replace(&mut self.base, base);
+        self.doc = Some(saved.board);
+        self.drop_gone();
+        // Undo must not bring back the stand-in for a file that has since been repaired.
+        saved.theirs.filter(|_| !repaired).map(|theirs| (started, theirs))
+    }
+    /// Saves the change made since `before` as one undo step. Anything that landed with it is its
+    /// own step below, so undoing the change keeps it.
+    fn persist_step(&mut self, before: Board, step: fn(Board) -> Undo) {
+        if let Some((base, theirs)) = self.persist(&[]) {
+            let landed = moodboard::merge(&base, &before, &theirs).0;
+            self.push_undo(Undo::Outside(before));
+            self.push_undo(step(landed));
+        } else {
+            self.push_undo(step(before));
+        }
+    }
+    /// Puts back an earlier board, together with anything saved outside in the meantime.
+    fn go_back(&mut self, prev: Board) {
+        self.doc = Some(prev.clone());
+        self.pick = None;
+        if self.persist(&[]).is_some() {
+            self.push_undo(Undo::Outside(prev));
+        }
+    }
+    /// Lets go of items that no longer exist.
+    fn drop_gone(&mut self) {
+        let Some(doc) = &self.doc else { return };
+        let gone = |id: &str| doc.kind(id).is_none() && !doc.connectors.iter().any(|c| c.id == id);
+        let connect_gone = self.connect_from.as_deref().is_some_and(gone);
+        if self.pick.as_ref().is_some_and(|p| match p {
+            Pick::Item(id) | Pick::Link(id) => gone(id),
+        }) {
+            self.pick = None;
+            self.swatches = None;
+        }
+        if connect_gone {
+            self.connect_from = None;
+        }
     }
     /// The world rectangle the stage shows, padded by `pad` screen points; None before layout.
     fn visible_world(&self, pad: f32) -> Option<BoardRect> {
@@ -580,30 +644,33 @@ impl Canvas {
 
     fn apply_reload(&mut self, stamp: (u64, u128), next: Board) -> bool {
         self.disk_stamp = stamp;
+        if !self.damaged
+            && let Some(mine) = self.doc.clone().filter(|doc| *doc != self.base)
+        {
+            // An edit here isn't safely on disk yet: merge it in and save again.
+            if self.persist(&[]).is_some() {
+                self.push_undo(Undo::Outside(mine));
+            }
+            return true;
+        }
+        self.base = next.clone();
         if self.doc.as_ref() == Some(&next) {
             return false;
         }
-        let gone = |id: &str| next.kind(id).is_none() && !next.connectors.iter().any(|c| c.id == id);
-        if self.pick.as_ref().is_some_and(|p| match p {
-            Pick::Item(id) | Pick::Link(id) => gone(id),
-        }) {
-            self.pick = None;
-            self.swatches = None;
+        // Undo must not bring back the stand-in for a file that has since been repaired.
+        if let Some(prev) = self.doc.replace(next)
+            && !std::mem::take(&mut self.damaged)
+        {
+            self.push_undo(Undo::Outside(prev));
         }
-        if self.connect_from.as_deref().is_some_and(gone) {
-            self.connect_from = None;
-        }
-        if let Some(prev) = self.doc.replace(next) {
-            self.push_undo(Undo::Board(prev));
-        }
+        self.drop_gone();
         self.error = None;
         self.bump();
         true
     }
     fn commit(&mut self, before: Board) {
         if self.doc.as_ref() != Some(&before) {
-            self.push_undo(Undo::Board(before));
-            self.persist();
+            self.persist_step(before, Undo::Board);
         }
     }
     fn pick_id(&self) -> Option<&str> {
@@ -715,17 +782,21 @@ fn sync(e: &mut editor::Editor) -> bool {
     if e.board.doc.is_none() {
         e.board.disk_stamp = disk_stamp(&root);
         match moodboard::load(&root) {
-            Ok(d) => e.board.doc = Some(d),
+            Ok(d) => {
+                e.board.base = d.clone();
+                e.board.doc = Some(d);
+            }
             Err(err) => {
                 // Keep the broken file untouched until the first edit rewrites it.
-                e.board.error = Some(err);
+                e.board.error = Some(format!("This board can't be read. Your next edit saves a copy of it first. {err}"));
+                e.board.damaged = true;
                 e.board.doc = Some(Board::default());
             }
         }
         e.board.bump();
         changed = true;
     }
-    if e.board.gesture.is_some() {
+    if e.board.gesture.is_some() || e.board.editing.is_some() {
         return changed;
     }
     let files = ref_files(e);
@@ -745,8 +816,10 @@ fn sync(e: &mut editor::Editor) -> bool {
     };
     let anchor = e.board.drop_anchor;
     let doc = e.board.doc.get_or_insert_with(Board::default);
-    let placed = doc.place_missing(&files, anchor, aspect);
-    let mut dirty = !placed.is_empty();
+    let mut placed = doc.place_missing(&files, anchor, aspect);
+    if !placed.is_empty() {
+        e.board.drop_anchor = None;
+    }
     for f in &files {
         if let Some(r) = doc.placements.get_mut(f)
             && !r.fitted
@@ -754,14 +827,26 @@ fn sync(e: &mut editor::Editor) -> bool {
         {
             r.h = (r.w * a).clamp(40., 4000.);
             r.fitted = true;
-            dirty = true;
+            placed.push(f.clone());
         }
     }
     if !placed.is_empty() {
-        e.board.drop_anchor = None;
-    }
-    if dirty {
-        e.board.persist();
+        // Placing images is not an edit: it never replaces a file that can't be read.
+        if e.board.damaged || moodboard::load(&root).is_err() {
+            for f in &placed {
+                if let Some(r) = e.board.doc.as_ref().and_then(|d| d.placements.get(f)) {
+                    e.board.base.placements.insert(f.clone(), *r);
+                }
+            }
+            e.board.bump();
+        } else {
+            let mine = e.board.doc.clone();
+            if e.board.persist(&placed).is_some()
+                && let Some(mine) = mine
+            {
+                e.board.push_undo(Undo::Outside(mine));
+            }
+        }
         changed = true;
     }
     if !e.board.framed && e.board.viewport[0] > 0. {
@@ -861,20 +946,53 @@ fn set_tool(s: &mut State, tool: Tool) {
     b.bump();
 }
 
+/// Runs a board command from the palette on the open whiteboard.
+pub(super) fn command(s: &mut State, id: &str) {
+    s.editor.specimens = false;
+    workspace::switch(s, workspace::Tab::Mood);
+    let (tool, hint) = match id {
+        "board.sticky" => (Tool::Sticky, "Click the board to add a sticky note"),
+        "board.section" => (Tool::Section, "Drag on the board to draw a section"),
+        "board.connect" => (Tool::Connect, "Click two items to connect them"),
+        _ => {
+            let files = ref_files(&s.editor);
+            let b = &mut s.editor.board;
+            b.fit(&files);
+            // A board that was never shown has no size yet: let it fit itself on its first frame.
+            b.framed = b.viewport[0] > 0.;
+            b.bump();
+            return;
+        }
+    };
+    set_tool(s, tool);
+    status(s, hint, Tone::Quiet);
+}
+
 pub(super) fn undo(s: &mut State) {
     commit_edit(s);
     let b = &mut s.editor.board;
     match b.undo.pop() {
         Some(Undo::Board(prev)) => {
-            b.doc = Some(prev);
-            b.pick = None;
-            b.persist();
+            b.go_back(prev);
             status(s, "Board change undone", Tone::Quiet);
+        }
+        Some(Undo::Outside(prev)) => {
+            // The board has no redo, so the change stays available as a copy.
+            let kept = b.root.as_ref().zip(b.doc.as_ref()).map_or(Ok(()), |(root, doc)| {
+                let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
+                crate::reconcile::keep_copy(root, "conflicts", "board.json", &bytes).map(drop)
+            });
+            if let Err(err) = kept {
+                b.push_undo(Undo::Outside(prev));
+                status(s, format!("Not undone. Could not keep a copy of the board: {err}"), Tone::Bad);
+                return;
+            }
+            b.go_back(prev);
+            status(s, "Undid a change made outside this window. A copy is in .atomic-history/conflicts", Tone::Quiet);
         }
         Some(Undo::Scene(prev)) => {
             if let Some(prev) = prev {
-                b.doc = Some(prev);
-                b.persist();
+                b.go_back(prev);
             }
             s.history(false);
         }
@@ -903,10 +1021,12 @@ fn delete_ref(s: &mut State, file: &str) {
     if let Some(doc) = b.doc.as_mut() {
         doc.remove(file);
     }
-    b.push_undo(Undo::Scene(before));
     b.pick = None;
     b.swatches = None;
-    b.persist();
+    match before {
+        Some(before) => b.persist_step(before, |b| Undo::Scene(Some(b))),
+        None => b.push_undo(Undo::Scene(None)),
+    }
     status(s, "Reference removed · Undo to restore", Tone::Quiet);
 }
 
@@ -1684,7 +1804,7 @@ fn top_bar(s: &State) -> El {
     }
     head = head.child(spacer());
     if let Some(err) = &e.board.error {
-        head = head.child(label(err, 12., 500., FAIL).max_w(320.).truncate());
+        head = head.child(chrome::tip(label(err, 12., 500., FAIL).max_w(320.).truncate(), "board-error", err));
     }
     if can_undo(e) {
         head = head.child(chrome::icon("mood-undo", "Undo", chrome::UNDO, false, |s, _| undo(s)));
@@ -2446,7 +2566,7 @@ fn dock(s: &State, vw: f32, vh: f32) -> El {
                 s.editor.board.bump();
             }),
             "curate-toggle",
-            "Taste Bank, Tabor Inbox, Are.na, Wikimedia and URL imports",
+            "Taste Bank, Are.na, Wikimedia and URL imports",
         ))
         .child(sep())
         .child(pill("board-zoom-out", "−", false, |s| {
@@ -2482,20 +2602,25 @@ fn dock(s: &State, vw: f32, vh: f32) -> El {
     row().key("board-dock-row").absolute(0., dock_top(vh)).w(vw).h(DOCK_ROW_H).center().child(bar)
 }
 
+/// The words in the empty Curate field. The field fits about 34 characters.
+fn curate_hint(src: u8) -> &'static str {
+    match src {
+        0 => "Search your Taste Bank",
+        1 => "Search Inspicado and Mobbin",
+        2 => "Search Are.na or paste a link",
+        3 => "Search Wikimedia Commons",
+        4 => "Search GLSL Studies",
+        _ => "Paste a link to an image",
+    }
+}
+
 fn curate_panel(s: &State, vw: f32, vh: f32) -> El {
     let e = &s.editor;
     let pw = 380.0_f32.min(vw - 24.);
     let w = pw - 28.;
     let src = (e.curate_source as usize).min(crate::inspiration::ALL_ADAPTERS.len() - 1) as u8;
     let busy = e.curate_job.is_some() || e.curate_search_job.is_some();
-    let placeholder = match src {
-        1 => "Search local Taste Bank (empty = show all)",
-        2 => "Search Inspicado / Mobbin catalog (e.g. onboarding, pricing, nav)",
-        3 => "Are.na search query or channel URL (e.g. brutalist-websites)",
-        4 => "Wikimedia Commons open archive search (e.g. bauhaus poster)",
-        5 => "Search 1,001 GLSL Studies (e.g. letterpress, kintsugi, brocade, fresnel)",
-        _ => "https://… direct PNG, JPEG, or WebP URL",
-    };
+    let placeholder = curate_hint(src);
     let mut tabs = col().gap(5.).w(w);
     let mut line = row().gap(5.);
     let mut in_line = 0;
@@ -2562,69 +2687,53 @@ fn curate_panel(s: &State, vw: f32, vh: f32) -> El {
         }
         panel = panel.child(cust);
     }
-    if src == 0 {
-        panel = panel
-            .child(
-                label(
-                    "Pull phone-saved captures from Tabor Mobile Inbox (target=atomic) into local NVMe + Taste Bank.",
-                    12.5,
-                    450.,
-                    DIM,
-                )
-                .wrap()
-                .w(w),
-            )
-            .child(button("cur-pull-tabor", if busy { "Pulling…" } else { "Pull Tabor Inbox" }, Kind::Primary, !busy, |s| {
-                start_curate_fetch(s, 0)
-            }));
+    let is_search = matches!(src, 0..=4);
+    let go_label = if busy {
+        "Working…"
+    } else if is_search {
+        "Search"
     } else {
-        let is_search = matches!(src, 1..=5);
-        let go_label = if busy {
-            "Working…"
-        } else if is_search {
-            "Search"
-        } else {
-            "Import URL"
-        };
-        panel = panel.child(
-            row()
-                .center_y()
-                .gap(8.)
-                .w(w)
-                .child(
-                    rune::text_input(&e.curate_input, TextStyle::new(13., 480.))
-                        .key("curate-input")
-                        .single_line()
-                        .grow(1.)
-                        .min_w(0.)
-                        .h(32.)
-                        .px(10.)
-                        .radius(6.)
-                        .fill(c(RAISED))
-                        .border(1., c(EDGE))
-                        .color(c(INK))
-                        .placeholder(placeholder, c(DIM))
-                        .on_edit(|s: &mut State| &mut s.editor.curate_input)
-                        .on_submit(move |s: &mut State, _| {
-                            if is_search {
-                                start_curate_search(s, src);
-                            } else {
-                                start_curate_fetch(s, src);
-                            }
-                        }),
-                )
-                .child(
-                    button("cur-go", go_label, Kind::Primary, !busy, move |s| {
+        "Import URL"
+    };
+    panel = panel.child(
+        row()
+            .center_y()
+            .gap(8.)
+            .w(w)
+            .child(
+                rune::text_input(&e.curate_input, TextStyle::new(13., 480.))
+                    .key("curate-input")
+                    .single_line()
+                    .grow(1.)
+                    .min_w(0.)
+                    .h(32.)
+                    .px(10.)
+                    .py(7.)
+                    .radius(6.)
+                    .fill(c(RAISED))
+                    .border(1., c(EDGE))
+                    .color(c(INK))
+                    .placeholder(placeholder, c(DIM))
+                    .on_edit(|s: &mut State| &mut s.editor.curate_input)
+                    .on_submit(move |s: &mut State, _| {
                         if is_search {
                             start_curate_search(s, src);
                         } else {
                             start_curate_fetch(s, src);
                         }
-                    })
-                    .px(11.),
-                ),
-        );
-    }
+                    }),
+            )
+            .child(
+                button("cur-go", go_label, Kind::Primary, !busy, move |s| {
+                    if is_search {
+                        start_curate_search(s, src);
+                    } else {
+                        start_curate_fetch(s, src);
+                    }
+                })
+                .px(11.),
+            ),
+    );
     for (ci, cand) in e.curate_results.iter().take(12).enumerate() {
         let c_pin = cand.clone();
         let c_bank = cand.clone();
@@ -2723,6 +2832,120 @@ mod tests {
     }
     fn doc(rt: &Runtime<State>) -> &Board {
         rt.state.editor.board.doc.as_ref().unwrap()
+    }
+
+    #[test]
+    fn curate_hints_fit_the_search_field() {
+        for src in 0..=5 {
+            assert!(curate_hint(src).chars().count() <= 32, "{}", curate_hint(src));
+        }
+    }
+
+    #[test]
+    fn opening_mood_never_replaces_a_damaged_board() {
+        let dir = std::env::temp_dir().join(format!("atomic-damaged-board-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = b"{\"stickies\":[{\"text\":\"keep me\"";
+        let path = dir.join(moodboard::FILE);
+        std::fs::write(&path, broken).unwrap();
+        let mut s = State::new(Document::new(&dir.join("style.json"), editorial_warm()), true);
+        editor::open(&mut s, dir.join("atomic.json")).unwrap();
+        s.editor.scene.media_refs.push(crate::references::Reference { file: file(1), ..Default::default() });
+        workspace::switch(&mut s, workspace::Tab::Mood);
+        tick(&mut s);
+        tick(&mut s);
+        assert_eq!(std::fs::read(&path).unwrap(), broken, "opening is not an edit");
+        assert!(s.editor.board.error.is_some());
+        assert!(s.editor.board.doc.as_ref().unwrap().placements.contains_key(&file(1)), "images still show");
+
+        // Repaired by hand: loads, and Undo can't put the empty stand-in over it.
+        let mut fixed = Board::default();
+        fixed.add_sticky(0., 0., STICKY_COLORS[0]);
+        std::fs::write(&path, serde_json::to_vec(&fixed).unwrap()).unwrap();
+        assert!(s.editor.board.reload_from_disk());
+        assert!(s.editor.board.error.is_none() && s.editor.board.undo.is_empty());
+
+        // Damaged again while open: a new image must not replace it, an edit keeps a copy.
+        std::fs::write(&path, broken).unwrap();
+        s.editor.scene.media_refs.push(crate::references::Reference { file: file(2), ..Default::default() });
+        tick(&mut s);
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        let b = &mut s.editor.board;
+        let before = b.doc.clone().unwrap();
+        b.doc.as_mut().unwrap().add_sticky(400., 0., STICKY_COLORS[0]);
+        b.commit(before);
+        assert_eq!(moodboard::load(&dir).unwrap().stickies.len(), 2);
+        let kept = std::fs::read_dir(dir.join(".atomic-history/damaged")).unwrap().flatten().next().unwrap();
+        assert_eq!(std::fs::read(kept.path()).unwrap(), broken);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_and_undo_keep_what_an_agent_saved() {
+        let dir = std::env::temp_dir().join(format!("atomic-board-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = Canvas { doc: Some(Board::default()), root: Some(dir.clone()), ..Default::default() };
+        let agent = |text: &str| {
+            let mut board = moodboard::load(&dir).unwrap();
+            let id = board.add_sticky(900., 900., STICKY_COLORS[1]);
+            board.set_text(&id, text);
+            moodboard::save(&dir, &board).unwrap();
+            id
+        };
+        let edit = |b: &mut Canvas| {
+            let before = b.doc.clone().unwrap();
+            let id = b.doc.as_mut().unwrap().add_sticky(0., 0., STICKY_COLORS[0]);
+            b.commit(before);
+            id
+        };
+        let on_disk = |id: &str| moodboard::load(&dir).unwrap().kind(id).is_some();
+        let undo = |b: &mut Canvas| match b.undo.pop() {
+            Some(Undo::Board(prev) | Undo::Outside(prev)) => b.go_back(prev),
+            _ => panic!(),
+        };
+
+        // Saved since the board was read, not reloaded yet: it is kept and shown.
+        let first = edit(&mut b);
+        let theirs = agent("one");
+        let second = edit(&mut b);
+        assert!([&first, &theirs, &second].iter().all(|id| on_disk(id)));
+        assert!(b.doc.as_ref().unwrap().kind(&theirs).is_some());
+        // Undo takes back only my edit, also when something new landed since.
+        let later = agent("two");
+        undo(&mut b);
+        assert!(!on_disk(&second) && on_disk(&first) && on_disk(&theirs) && on_disk(&later));
+        // The agent's changes are their own steps.
+        undo(&mut b);
+        assert!(!on_disk(&later) && on_disk(&theirs));
+        undo(&mut b);
+        assert!(!on_disk(&theirs) && on_disk(&first));
+
+        // An agent that wrote over a save made without the lock doesn't take my edit with it.
+        let stale = moodboard::load(&dir).unwrap();
+        let lock = crate::pack::SaveLock::acquire(&dir.join(".atomic-history"), "busy").unwrap();
+        let mine = edit(&mut b);
+        assert!(on_disk(&mine));
+        let mut board = stale;
+        let note = board.add_sticky(500., 0., STICKY_COLORS[2]);
+        moodboard::save(&dir, &board).unwrap();
+        drop(lock);
+        b.disk_stamp = (0, 0);
+        assert!(b.reload_from_disk());
+        assert!(on_disk(&mine) && on_disk(&note));
+        assert_eq!(b.doc, Some(moodboard::load(&dir).unwrap()));
+
+        // Undoing an agent's change from the window keeps a copy, as there is no redo.
+        let mut s = State::new(Document::new(&dir.join("style.json"), editorial_warm()), true);
+        editor::open(&mut s, dir.join("atomic.json")).unwrap();
+        workspace::switch(&mut s, workspace::Tab::Mood);
+        let theirs = agent("three");
+        s.editor.board.disk_stamp = (0, 0);
+        assert!(s.editor.board.reload_from_disk());
+        super::undo(&mut s);
+        assert!(!on_disk(&theirs));
+        let kept = std::fs::read_dir(dir.join(".atomic-history/conflicts")).unwrap().flatten().next().unwrap();
+        assert!(std::fs::read_to_string(kept.path()).unwrap().contains(&theirs));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2960,7 +3183,7 @@ mod tests {
             let a = d.add_sticky(-200., 120., STICKY_COLORS[0]);
             let c = d.add_sticky(420., 120., STICKY_COLORS[2]);
             link = d.connect(&a, &c).unwrap();
-            b.persist();
+            b.persist(&[]);
         });
         frame(rt);
         press(rt, &format!("board-link-{link}"));

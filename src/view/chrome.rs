@@ -164,20 +164,27 @@ pub(super) fn glyph_sized(svg: &'static str, ink: u32, sz: f32) -> El {
     })
 }
 
-pub(super) fn tip(control: El, key: &str, hint: &str) -> El {
-    let key = key.to_owned();
-    let hint = hint.to_owned();
-    let change = move |s: &mut State, visible: bool, tx: &mut Tx| {
-        if visible {
-            s.shell.tip = Some((key.clone(), hint.clone()));
-        } else if s.shell.tip.as_ref().is_some_and(|v| v.0 == key) {
-            s.shell.tip = None;
-        }
-        tx.instant()
-    };
-    control
-        .on_hover_change(change.clone())
-        .on_focus_change(change)
+/// Rune draws the hint itself, so pointing at a control never changes state or rebuilds the view.
+pub(super) fn tip(control: El, _key: &str, hint: &str) -> El {
+    control.help(hint)
+}
+
+/// How every [`tip`] looks. Resting on a control or focusing it from the keyboard shows it.
+pub(super) fn tip_look(hidden: bool) -> rune::HelpLook {
+    rune::HelpLook::system(true)
+        .side(rune::Side::Top)
+        .gap(7.)
+        .padding(9., 6.5)
+        .radius(6.)
+        .fill(c(BG))
+        .ink(c(INK))
+        .ring(1., c(EDGE))
+        .font(rune::TextStyle::new(12., 530.).lh(16.))
+        .shadows([])
+        .on_focus(!hidden)
+        // Hints turned off: wait longer than any session.
+        .delay(if hidden { 1e9 } else { 0.35 })
+        .skip_delay(0.3)
 }
 
 pub(super) fn icon(
@@ -205,24 +212,6 @@ pub(super) fn icon(
         .on_press(f)
         .child(glyph(svg, if active { ACCENT_INK } else { INK }));
     tip(control, &key, name)
-}
-
-pub(super) fn tooltip(s: &State) -> Option<El> {
-    let (key, hint) = s.shell.tip.as_ref()?;
-    if s.shell.popup.is_some() || s.editor.drag.is_some() || s.shell.prefs.hide_hints {
-        return None;
-    }
-    Some(
-        el().anchored(key, rune::Side::Top, rune::Align::Center, 7.)
-            .px(9.)
-            .h(29.)
-            .center()
-            .radius(6.)
-            .fill(c(BG))
-            .border(1., c(EDGE))
-            .shadow(3., 8., Color::BLACK.alpha(0.3))
-            .child(label(hint, 12., 530., INK)),
-    )
 }
 
 // ---------------------------------------------------------------------------------------------

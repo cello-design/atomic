@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Atomic
+GenericName=Design App
+Comment=Design graphics, components and motion on plain files
+Exec=atomic %u
+Icon=design.cello.atomic
+Terminal=false
+Categories=Graphics;VectorGraphics;2DGraphics;
+Keywords=design;vector;svg;prototype;animation;
+MimeType=x-scheme-handler/atomic;
+StartupNotify=true
+StartupWMClass=design.cello.atomic

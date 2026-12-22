@@ -23,7 +23,7 @@ Select any frame to configure its lint posture in the Inspector:
 
 ## Comments, Sourcing Moodboard, User Flows & Motion
 - **Comments (`C`):** Pin review threads directly on artwork; unread counts pulse gently on the dock icon.
-- **Sourcing & Moodboard (`⌘3`):** Open **Curate** to search and import visual/UI references from your local **Taste Bank**, **Tabor Inbox**, **Inspicado**, **Are.na**, **Wikimedia**, or any **HTTPS URL**, toggle preferred sources in **Customize**, pin with mandatory `.source-map.json` provenance sidecars, and drop curated references onto the canvas in one click.
+- **Sourcing & Moodboard (`⌘3`):** Open **Curate** to search and import visual/UI references from your local **Taste Bank**, **Inspicado**, **Are.na**, **Wikimedia**, or any **HTTPS URL**, toggle preferred sources in **Customize**, pin with mandatory `.source-map.json` provenance sidecars, and drop curated references onto the canvas in one click.
 - **User Flows (`⌘6`):** Map screens, decisions, notes, and paired light/dark built captures (`flow.json`) with collapsible branch groups and export a zero-dependency interactive `journey.html`.
 - **Human Taste Pins & Agent Branches (`⌘5`):** Manual edits in the canvas auto-pin changed properties so headless agents cannot overwrite your taste on `main`; agent proposals land in `.atomic-branches/` for side-by-side preview and 1-click **Accept (keep pins)**, **Accept all**, or **Dismiss** in **Versions (`⌘5`)**.
 - **Motion transitions:** Create two frames with matching layer labels (e.g. `Start` → `End`) to preview and export 30 fps transitions in **Exports (`⌘4`)**. Select both and choose **Animate between frames** to open the Motion bar.

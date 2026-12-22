@@ -400,9 +400,6 @@ pub(in crate::view) fn overlay(s: &State, root: El, w: f32, h: f32) -> El {
     if s.shell.onboarding.open {
         root = root.child(crate::view::onboarding::overlay(s, w, h));
     }
-    if let Some(tooltip) = chrome::tooltip(s) {
-        root = root.child(tooltip)
-    }
     root
 }
 
@@ -420,6 +417,7 @@ fn update_machines_dialog(s: &State, upd: &crate::updater::UpdateStatus, w: f32,
     let dirty = (!s.shell.no_tabs && (s.dirty() || s.editor.changed))
         || s.shell.parked.iter().any(|t| t.dirty() || t.editor.changed);
     let exe = upd.executable.clone();
+    let ready = upd.ready_to_restart();
 
     let mut card = col()
         .key("update-machines-dialog")
@@ -547,7 +545,7 @@ fn update_machines_dialog(s: &State, upd: &crate::updater::UpdateStatus, w: f32,
         card = card.child(label(msg, 12., 500., FAIL).wrap());
     }
 
-    if dirty {
+    if dirty && ready {
         card = card.child(
             row()
                 .px(10.)
@@ -630,11 +628,24 @@ fn update_machines_dialog(s: &State, upd: &crate::updater::UpdateStatus, w: f32,
             .px(12.),
         );
     }
-    if dirty {
+    if !ready {
+        let page = upd.download_page();
+        actions = actions.child(
+            button("update-download", "Download", Kind::Primary, true, move |s| {
+                editor::report(
+                    s,
+                    crate::preview_server::open_web_page(&page)
+                        .map(|()| "Opened the download page in your browser".into()),
+                );
+            })
+            .h(32.)
+            .px(14.),
+        );
+    } else if dirty {
         actions = actions.child(
             button("update-save-restart", "Save & Restart", Kind::Primary, true, move |s| {
-                if let Err(err) = project::save(s) {
-                    editor::report(s, Err(err));
+                if !navigation::save_all(s) {
+                    s.shell.update_dialog = false;
                     return;
                 }
                 match crate::updater::relaunch_local(exe_save.as_ref(), Some(&s.editor.file)) {
@@ -678,11 +689,10 @@ pub(super) enum Section {
     ExportPreview,
     Keys,
     Devices,
-    Publishing,
     Help,
 }
 use Section::*;
-pub(super) const SECTIONS: [(Section, &str, &str, &str); 7] = [
+pub(super) const SECTIONS: [(Section, &str, &str, &str); 6] = [
     (
         Canvas,
         "Canvas",
@@ -714,12 +724,6 @@ pub(super) const SECTIONS: [(Section, &str, &str, &str); 7] = [
         "connect Mac PC, render, sharing, agents and local sessions",
     ),
     (
-        Publishing,
-        "Tabor",
-        chrome::SWATCHES,
-        "design system article, publish on save",
-    ),
-    (
         Help,
         "Help",
         chrome::SEARCH,
@@ -742,6 +746,9 @@ pub(super) fn section(s: &mut State, id: Section, tx: &mut Tx) {
         }
     }
     refresh_decision_secrets(s);
+    if s.shell.persist {
+        refresh_setup(s);
+    }
     s.shell.settings = true;
     s.shell.section = id
 }
@@ -1176,6 +1183,7 @@ fn export_preview(s: &State, body: El) -> El {
         );
 
     let dmode = s.shell.prefs.decision_mode;
+    let hosted = has_hosted_pass(s);
     let mode_row = row().gap(6.).children([
         (
             "decision-mode-byo",
@@ -1189,7 +1197,7 @@ fn export_preview(s: &State, body: El) -> El {
             "decision-mode-off",
             DecisionComputeMode::Off,
         ),
-    ].into_iter().map(|(key, mode)| {
+    ].into_iter().filter(|(_, mode)| hosted || *mode != DecisionComputeMode::Hosted).map(|(key, mode)| {
         button(
             key,
             mode.label(),
@@ -1218,7 +1226,11 @@ fn export_preview(s: &State, body: El) -> El {
         ))
         .child(pref(
             "Visual check compute",
-            "Use your own Decision 2 key, a hosted convenience pass, or turn off decision models to rely on local Rust lint + your SOTA agent.",
+            if hosted {
+                "Use your own Decision 2 key, a hosted convenience pass, or turn off decision models to rely on local Rust lint + your SOTA agent."
+            } else {
+                "Use your own Decision 2 key, or turn off decision models to rely on local Rust lint + your SOTA agent."
+            },
             mode_row,
         ));
 
@@ -1291,7 +1303,11 @@ fn export_preview(s: &State, body: El) -> El {
             } else {
                 "Decision 2 API key"
             },
-            "Stored in OS-sealed secret storage (Windows DPAPI / macOS Keychain). Never written to style.json or preferences.json.",
+            if cfg!(target_os = "linux") {
+                "Stored unencrypted in a file only your account can read. Never written to style.json or preferences.json."
+            } else {
+                "Stored in OS-sealed secret storage (Windows DPAPI / macOS Keychain). Never written to style.json or preferences.json."
+            },
             secret_row,
         ));
     }
@@ -1332,23 +1348,25 @@ fn keys(mut body: El) -> El {
 fn share(s: &State, mut body: El) -> El {
     let peer = s.editor.peer.is_some();
     let session = s.editor.session.is_some();
-    body = body.child(pref(
-        "Paired device",
-        "Share this project over Tailscale and render on the PC.",
-        button(
-            "pair",
-            if peer {
-                "Disconnect"
-            } else if cfg!(windows) {
-                "Share with Mac"
-            } else {
-                "Join PC"
-            },
-            Kind::Plain,
-            !session,
-            peer::toggle,
-        ),
-    ));
+    if has_pairing(s) {
+        body = body.child(pref(
+            "Paired device",
+            "Share this project over Tailscale and render on the PC.",
+            button(
+                "pair",
+                if peer {
+                    "Disconnect"
+                } else if cfg!(windows) {
+                    "Share with Mac"
+                } else {
+                    "Join PC"
+                },
+                Kind::Plain,
+                !session,
+                peer::toggle,
+            ),
+        ));
+    }
     if !cfg!(windows) && peer {
         body = body.child(pref(
             "PC rendering",
@@ -1439,10 +1457,10 @@ pub(in crate::view) fn settings(s: &State, w: f32, leading: f32) -> El {
     let mut found = false;
     let category = s.shell.section;
     for (i, &(id, name, svg, hint)) in SECTIONS.iter().enumerate() {
-        if i == 0 || i == 4 || i == 6 {
+        if i == 0 || i == 4 || i == 5 {
             let (end, group) = match i {
                 0 => (4, "This device"),
-                4 => (6, "This project"),
+                4 => (5, "This project"),
                 _ => (SECTIONS.len(), "Help"),
             };
             if !SECTIONS[i..end]
@@ -1487,7 +1505,7 @@ pub(in crate::view) fn settings(s: &State, w: f32, leading: f32) -> El {
         nav = nav.child(label("No matching settings", 13., 450., DIM).px(9.).pt(10.));
     }
     let (_, name, _, _) = SECTIONS.iter().find(|v| v.0 == category).unwrap();
-    let scope = if matches!(category, Devices | Publishing) {
+    let scope = if category == Devices {
         title(&s.editor.file)
     } else {
         "This device".into()
@@ -1504,7 +1522,6 @@ pub(in crate::view) fn settings(s: &State, w: f32, leading: f32) -> El {
         .child(label(*name, 24., 630., INK).pb(18.));
     let body=match category{
         Canvas=>general(s,body),Projects=>recent(s,body),ExportPreview=>export_preview(s,body),Keys=>keys(body),Devices=>share(s,body),Help=>help(body),
-        Publishing=>body.child(label("The local design system page refreshes on save. Link this project to keep a private copy in Tabor.",14.,450.,DIM).pb(18.)).child(publish::panel(s)),
     };
     let right = col()
         .min_w(0.)

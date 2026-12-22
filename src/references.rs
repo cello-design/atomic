@@ -43,12 +43,9 @@ pub struct Reference {
     /// Explicit license label (e.g. `CC-BY-4.0`, `CC0`, `Public Domain`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub license: String,
-    /// Source adapter (`local | taste-bank | tabor-feeder | inspicado | mobbin | arena | wikimedia | url`).
+    /// Source adapter (`local | taste-bank | inspicado | mobbin | arena | wikimedia | url`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub adapter: String,
-    /// Optional Tabor Mobile Capture Feeder inbox item ID for idempotent dedupe/ack.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tabor_inbox_id: Option<String>,
 }
 fn ordinary(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {

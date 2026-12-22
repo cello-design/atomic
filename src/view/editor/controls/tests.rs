@@ -104,6 +104,8 @@ fn canvas_and_tree_hover_and_real_double_click() {
         assert_eq!(rt.state.editor.current(), Some(art.outer.clone()));
         let row = rt.find(&format!("layer-{:?}", art.b)).unwrap();
         hover(rt, row);
+        rt.frame(LIST_REST.as_secs_f64());
+        rt.frame(0.02);
         assert_eq!(rt.state.editor.nav.hover_target(), Some(&Layer(art.b)));
         assert!(rt.state.editor.hover_name().unwrap().ends_with("Center"));
         assert!(rt.find("hover-outline").is_some());
@@ -211,6 +213,57 @@ fn native_commands_group_undo_redo_and_text_focus() {
         assert_eq!(rt.state.editor.tab, workspace::Tab::System);
         key(rt, Key::Text("1".into()), Mods::CMD);
         assert_eq!(rt.state.editor.tab, workspace::Tab::Design);
+    });
+}
+/// The artwork is drawn where its outlines and click areas are, after a page or canvas size change.
+#[test]
+fn artwork_is_drawn_where_the_canvas_says() {
+    fn drawn(rt: &Runtime<State>) -> [f32; 2] {
+        let (r, _) = rt.presented(&format!("stage-camera-pan-{}", rt.state.tab_id)).unwrap();
+        let (cx, cy) = rt.find("stage").unwrap();
+        let [w, h] = rt.state.editor.viewport;
+        [r[0] - (cx - w / 2.), r[1] - (cy - h / 2.)]
+    }
+    fn near(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 0.6 && (a[1] - b[1]).abs() < 0.6
+    }
+    #[track_caller]
+    fn check(rt: &Runtime<State>) {
+        assert!(near(drawn(rt), rt.state.editor.pan), "{:?} vs {:?}", drawn(rt), rt.state.editor.pan);
+    }
+    run(|rt, _| {
+        check(rt);
+        for hidden in [true, false] {
+            let before = rt.state.editor.pan;
+            rt.update(|s, _| s.shell.rail_hidden = hidden);
+            rt.frame(0.02);
+            // The first frame reports the new size; the next one draws with it.
+            rt.frame(0.02);
+            assert!(!near(rt.state.editor.pan, before));
+            check(rt);
+        }
+        // Another page's artwork, fitted at another zoom in the same canvas.
+        let pages = [(4000., 300.), (0., 0.), (90., 5000.)];
+        for (seen, (x, y)) in [true, false].into_iter().flat_map(|v| pages.map(|p| (v, p))) {
+            let (size, before) = (rt.state.editor.viewport, rt.state.editor.pan);
+            rt.set_live_visible(seen);
+            rt.update(move |s, _| {
+                s.editor.scene = Scene::default();
+                s.editor.scene.add(Node::new("Frame", 0., 0.));
+                s.editor.scene.add(Node::new("Frame", x, y));
+                s.editor.reset();
+            });
+            rt.frame(0.02);
+            assert_eq!(rt.state.editor.viewport, size);
+            assert!(!near(rt.state.editor.pan, before));
+            if !seen {
+                // A covered window keeps its old position until it can be seen again.
+                assert!(!near(drawn(rt), rt.state.editor.pan));
+                rt.set_live_visible(true);
+                rt.frame(0.02);
+            }
+            check(rt);
+        }
     });
 }
 #[test]
@@ -396,7 +449,8 @@ fn leased_group_member_blocks_edits_without_an_undo_record() {
 }
 fn press(rt: &mut Runtime<State>, id: &str) {
     if matches!(id,"Circle"|"Square"|"Diamond"|"Triangle") {press(rt,"shapes");}
-    if id.starts_with("align-"){press(rt,"align");}
+    // The buttons take clicks one frame after their panel opens.
+    if id.starts_with("align-"){press(rt,"align");rt.frame(0.02);}
     let pt = rt.find(id).unwrap_or_else(|| panic!("Missing {id}"));
     click(rt, pt);
     rt.frame(0.02);
@@ -901,6 +955,17 @@ fn audit_image_opacity_live_canvas_shader_on_frame_and_gradient_stack() {
         );
         press(rt, "header-update-capsule");
         assert!(rt.state.shell.update_dialog, "clicking top-right update icon opens update dialog");
+
+        // With nothing installed locally there is nothing to restart into, so offer the download.
+        assert!(rt.find("update-download").is_none());
+        rt.update(|s, _| {
+            s.shell.update = Some(
+                crate::updater::parse_github_release_json(r#"{"tag_name":"v999.0.0"}"#, "0.1.0").unwrap(),
+            );
+        });
+        rt.frame(0.0);
+        assert!(rt.find("update-download").is_some());
+        assert!(rt.find("update-restart-now").is_none() && rt.find("update-save-restart").is_none());
     });
 }
 
@@ -1066,6 +1131,60 @@ fn double_click_nested_text_drills_down_before_editing() {
             rt.state.editor.nav.typing.is_some(),
             "double-clicking an already-selected text layer must open the text editor"
         );
+    });
+}
+
+/// Sweeping the left panel lights each row and button without building the view again.
+#[test]
+fn sweeping_the_left_panel_does_not_rebuild_the_view() {
+    run(|rt, art| {
+        let spots: Vec<(f32, f32)> = [
+            format!("layer-{:?}", art.frame),
+            format!("layer-{:?}", art.a),
+            format!("layer-{:?}", art.b),
+            "layers".into(),
+            "components".into(),
+            "threads".into(),
+        ]
+        .iter()
+        .filter_map(|key| rt.find(key))
+        .collect();
+        assert!(spots.len() >= 4, "rows and buttons on screen: {}", spots.len());
+        let before = rt.present_view_commits();
+        for _ in 0..3 {
+            for &(x, y) in &spots {
+                rt.pointer_move(x, y);
+                rt.frame(0.016);
+            }
+        }
+        assert_eq!(rt.present_view_commits(), before);
+
+        // Resting on a row outlines its layer, and resting on a button shows its hint.
+        let (x, y) = spots[0];
+        rt.pointer_move(x, y);
+        rt.frame(0.02);
+        rt.frame(LIST_REST.as_secs_f64());
+        rt.frame(0.02);
+        assert!(rt.state.editor.nav.hover_target().is_some());
+        let (x, y) = rt.find("components").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..30 {
+            rt.frame(0.05);
+        }
+        assert_eq!(rt.help_tooltip().map(|(text, _)| text.to_owned()).as_deref(), Some("Components"));
+
+        // The keyboard shows a hint at once, unless hints are off.
+        rt.pointer_move(700., 400.);
+        rt.frame(0.5);
+        assert!(rt.help_tooltip().is_none());
+        rt.focus_by_role("tab", "Components");
+        rt.frame(0.5);
+        assert!(rt.help_tooltip().is_some());
+        rt.state.shell.prefs.hide_hints = true;
+        rt.invalidate();
+        rt.frame(0.02);
+        rt.frame(0.02);
+        assert!(rt.help_tooltip().is_none());
     });
 }
 

@@ -94,6 +94,35 @@ fn native_command_input_switches_modes_and_reviews_only_owning_tab(){
     for root in roots{let _=std::fs::remove_dir_all(root);}
 }
 #[test]
+fn save_and_restart_saves_every_tab_and_stops_when_one_fails(){
+    let mut s=latency::identity();
+    let mut parked=latency::identity();
+    project::save(&mut s).unwrap();
+    project::save(&mut parked).unwrap();
+    let roots=[&s,&parked].map(|s|s.editor.file.parent().unwrap().to_path_buf());
+    let edit=|s:&mut State,name:&str|{
+        s.editor.scene.add(crate::scene::Node::new(name,0.,0.));
+        s.editor.changed=true;
+    };
+    edit(&mut s,"front edit");
+    edit(&mut parked,"background edit");
+    let background=parked.tab_id;
+    s.shell.parked.push(Box::new(parked));
+    assert!(save_all(&mut s),"{}",s.status);
+    assert!(tabs(&s).all(|(_,t)|!t.dirty()&&!t.editor.changed));
+    for (root,name) in roots.iter().zip(["front edit","background edit"]){
+        assert!(std::fs::read_to_string(root.join("atomic.json")).unwrap().contains(name),"{name} was not saved");
+    }
+    // A background tab that cannot be saved comes to the front and blocks the restart.
+    edit(&mut s.shell.parked[0],"clashing edit");
+    std::fs::write(roots[1].join("atomic.json"),b"{\"changed\":\"elsewhere\"}").unwrap();
+    assert!(!save_all(&mut s));
+    assert_eq!(s.tab_id,background);
+    assert!(s.editor.changed);
+    assert!(s.status.contains("Project changed on disk"),"{}",s.status);
+    for root in roots{let _=std::fs::remove_dir_all(root);}
+}
+#[test]
 fn project_tabs_and_saved_threads_follow_folders(){
     let mut s=latency::identity();
     project::save(&mut s).unwrap();

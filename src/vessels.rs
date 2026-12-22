@@ -16,7 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Default symbolic board identifier for bundled 97/3 structural vessels.
-pub(crate) const TABOR_BOARD_ID: &str = "atomic-design-vessels";
+pub(crate) const VESSEL_BOARD_ID: &str = "atomic-design-vessels";
 const TASTE_BANK_DIR: &str = ".atomic-taste-bank";
 const DEFAULT_SLIDE_W: f64 = 1920.0;
 const DEFAULT_SLIDE_H: f64 = 1080.0;
@@ -204,7 +204,7 @@ impl Dataset {
     }
 }
 
-/// Canonical vessel catalog entry matching `shelf_design_bank` `patterns[]`.
+/// Canonical vessel catalog entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VesselSpec {
@@ -220,8 +220,6 @@ pub struct VesselSpec {
     pub frame_class: FrameClass,
     #[serde(default)]
     pub layout_sig: String,
-    pub pinned_tabor_page_id: String,
-    pub pinned_tabor_board_id: String,
 }
 
 /// Returns the 12 bundled 97/3 structural vessels (5 document/deck + 5 landing-page section vessels
@@ -246,8 +244,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselMessageFrame".into(),
             frame_class: FrameClass::Message,
             layout_sig: "deck-message-anchor-rule".into(),
-            pinned_tabor_page_id: "01M9XGQSC4Y5T4X1C5BDEAJJ7S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-reading-frame".into(),
@@ -267,8 +263,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselReadingFrame".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "deck-reading-2col-cards".into(),
-            pinned_tabor_page_id: "01M9XGQRCESXXVYKZMJE3ZWM2S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-small-multiples".into(),
@@ -288,8 +282,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselSmallMultiples".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "chart-small-multiples-grid".into(),
-            pinned_tabor_page_id: "01M9XGQT3DAYMKPT5GFJSAGP28".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-brand-specimen".into(),
@@ -309,8 +301,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselBrandSpecimen".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "specimen-4x2-token-grid".into(),
-            pinned_tabor_page_id: "01M9XGQRCESXXVYKZMJE3ZWM2S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "deck-pacing-sequence".into(),
@@ -329,8 +319,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicDeckPacingSequence".into(),
             frame_class: FrameClass::Message,
             layout_sig: "deck-sequence-6-frame-ma".into(),
-            pinned_tabor_page_id: "01M9XGQSC4Y5T4X1C5BDEAJJ7S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-landing-poster".into(),
@@ -344,8 +332,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselLandingPoster".into(),
             frame_class: FrameClass::Message,
             layout_sig: "landing-poster-open-single-cta".into(),
-            pinned_tabor_page_id: "01M9XGQSC4Y5T4X1C5BDEAJJ7S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-landing-data-field".into(),
@@ -359,8 +345,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselLandingDataField".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "landing-data-field-wide-viz-2col-hairline".into(),
-            pinned_tabor_page_id: "01M9XGQRCESXXVYKZMJE3ZWM2S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-landing-split-lab".into(),
@@ -374,8 +358,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselLandingSplitLab".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "landing-split-7-5-visual-left-prose-right".into(),
-            pinned_tabor_page_id: "01M9XGQRCESXXVYKZMJE3ZWM2S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-landing-panorama".into(),
@@ -389,8 +371,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselLandingPanorama".into(),
             frame_class: FrameClass::Message,
             layout_sig: "landing-panorama-full-bleed-track".into(),
-            pinned_tabor_page_id: "01M9XGQSC4Y5T4X1C5BDEAJJ7S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-landing-ledger".into(),
@@ -404,8 +384,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselLandingLedger".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "landing-ledger-4col-hairline-closing".into(),
-            pinned_tabor_page_id: "01M9XGQRCESXXVYKZMJE3ZWM2S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-style-tile".into(),
@@ -419,8 +397,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselStyleTile".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "style-tile-specimen".into(),
-            pinned_tabor_page_id: "01M9XGQRCESXXVYKZMJE3ZWM2S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
         VesselSpec {
             id: "vessel-project-lifecycle-row".into(),
@@ -434,8 +410,6 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
             kit_export: "AtomicVesselProjectLifecycleRow".into(),
             frame_class: FrameClass::Reading,
             layout_sig: "project-lifecycle-row".into(),
-            pinned_tabor_page_id: "01M9XGQRCESXXVYKZMJE3ZWM2S".into(),
-            pinned_tabor_board_id: TABOR_BOARD_ID.into(),
         },
     ]
 }
@@ -443,7 +417,7 @@ pub(crate) fn builtin_vessels() -> Vec<VesselSpec> {
 pub(crate) fn catalog_json_pretty() -> String {
     serde_json::to_string_pretty(&json!({
         "schemaVersion": 1,
-        "boardId": TABOR_BOARD_ID,
+        "boardId": VESSEL_BOARD_ID,
         "vessels": builtin_vessels(),
         "starters": crate::starter_layouts::catalog(),
     }))
@@ -1930,7 +1904,7 @@ pub(crate) fn default_sample_dataset() -> Dataset {
 }
 
 /// Plain-file local Taste Bank cache (`<root>/.atomic-taste-bank/`).
-/// Mirrors Tabor `shelf_design_bank` `patterns[]` + `inspiration[]` offline without IPC or silent drift.
+/// Holds `patterns[]` + `inspiration[]` offline without IPC or silent drift.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TasteBankDiff {
@@ -1958,7 +1932,7 @@ pub(crate) fn write_taste_bank_cache(root: &Path) -> Result<PathBuf, String> {
 
     let catalog = serde_json::to_string_pretty(&json!({
         "schemaVersion": 1,
-        "boardId": TABOR_BOARD_ID,
+        "boardId": VESSEL_BOARD_ID,
         "patterns": vessels,
     }))
     .map_err(|e| e.to_string())?;
@@ -1969,7 +1943,7 @@ pub(crate) fn write_taste_bank_cache(root: &Path) -> Result<PathBuf, String> {
     if !inspiration_path.exists() {
         let empty = serde_json::to_string_pretty(&json!({
             "schemaVersion": 1,
-            "boardId": TABOR_BOARD_ID,
+            "boardId": VESSEL_BOARD_ID,
             "items": [],
         }))
         .map_err(|e| e.to_string())?;

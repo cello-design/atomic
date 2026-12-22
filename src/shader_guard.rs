@@ -49,6 +49,10 @@ pub const MAX_GLOBAL_EXPRESSIONS: usize = 256;
 pub const MAX_ARRAY_LEN: u32 = 64;
 /// Maximum members in any `struct` type.
 pub const MAX_STRUCT_MEMBERS: usize = 16;
+/// Maximum bytes of any single type, counting everything nested inside it.
+pub const MAX_TYPE_BYTES: u32 = 4 * 1024;
+/// Maximum bytes of all local variables in one function.
+pub const MAX_LOCAL_BYTES: u32 = 16 * 1024;
 /// Maximum expanded worst-case work units for `material` (accounting for helper call fan-out).
 pub const MAX_EXPANDED_COST: u32 = 1024;
 
@@ -267,6 +271,14 @@ fn check_module_structure(source: &str, module: &Module) -> Result<(), String> {
 fn check_types(source: &str, module: &Module) -> Result<(), String> {
     for (handle, ty) in module.types.iter() {
         let span = module.types.get_span(handle);
+        let bytes = ty.inner.try_size(module.to_ctx());
+        if !bytes.is_some_and(|b| b <= MAX_TYPE_BYTES) {
+            return Err(format_span_error(
+                source,
+                span,
+                format!("type is too large (limit {MAX_TYPE_BYTES} bytes, counting everything inside it)"),
+            ));
+        }
         match &ty.inner {
             TypeInner::Scalar(s) => check_scalar(source, span, *s)?,
             TypeInner::Vector { scalar, .. } => check_scalar(source, span, *scalar)?,
@@ -415,6 +427,20 @@ fn check_functions_and_cost(source: &str, module: &Module) -> Result<(), String>
                     "function `{fn_name}` has {} expressions (limit {MAX_EXPRESSIONS_PER_FN})",
                     func.expressions.len()
                 ),
+            ));
+        }
+
+        // Every type is at most MAX_TYPE_BYTES by now, so this sum cannot overflow.
+        let local_bytes: u32 = func
+            .local_variables
+            .iter()
+            .map(|(_, local)| module.types[local.ty].inner.size(module.to_ctx()))
+            .sum();
+        if local_bytes > MAX_LOCAL_BYTES {
+            return Err(format_span_error(
+                source,
+                fn_span,
+                format!("function `{fn_name}` keeps {local_bytes} bytes of local variables (limit {MAX_LOCAL_BYTES})"),
             ));
         }
 
@@ -979,6 +1005,30 @@ fn material(uv: vec2<f32>, normal: vec3<f32>, color: vec3<f32>, time: f32) -> ve
     fn accepts_valid_snippets() {
         assert_eq!(validate(VALID_SIMPLE), Ok(()));
         assert_eq!(validate(VALID_WITH_HELPERS), Ok(()));
+    }
+
+    #[test]
+    fn rejects_huge_nested_types_and_locals() {
+        let material = |types: &str, body: &str| {
+            format!(
+                "{types}\nfn material(uv: vec2<f32>, normal: vec3<f32>, color: vec3<f32>, time: f32) -> vec3<f32> {{\n{body}\nreturn color;\n}}"
+            )
+        };
+        // 256 MiB per pixel, although each level is within the length limit.
+        let nested = "var x: array<array<array<array<vec4<f32>, 64>, 64>, 64>, 64>; x[0][0][0][0] = vec4<f32>(time);";
+        // Past what fits in 32 bits.
+        let deeper = "var x: array<array<array<array<array<array<vec4<f32>, 64>, 64>, 64>, 64>, 64>, 64>; x[0][0][0][0][0][0] = vec4<f32>(time);";
+        let in_struct = "var b: B; b.a[0].v[0] = vec4<f32>(time);";
+        let structs = "struct A { v: array<vec4<f32>, 64>, w: array<vec4<f32>, 64> }\nstruct B { a: array<A, 64> }";
+        for source in [material("", nested), material("", deeper), material(structs, in_struct)] {
+            assert!(validate(&source).is_err(), "{source}");
+        }
+        let many: String = (0..20).map(|i| format!("var v{i}: array<vec4<f32>, 64>; v{i}[0] = vec4<f32>(time);\n")).collect();
+        let err = validate(&material("", &many)).unwrap_err();
+        assert!(err.contains("local variables"), "{err}");
+        // One plain array of the longest allowed length still works.
+        let plain = "var x: array<vec4<f32>, 64>; x[0] = vec4<f32>(time);";
+        assert_eq!(validate(&material("", plain)), Ok(()));
     }
 
     #[test]

@@ -869,6 +869,7 @@ pub fn ascii_svg(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {svg_w} {svg_h}\" width=\"{svg_w}\" height=\"{svg_h}\">"
     );
     if let Some(bg) = bg_hex {
+        let bg = safe_color(bg);
         let _ = writeln!(out, "  <rect width=\"100%\" height=\"100%\" fill=\"{bg}\"/>");
     }
     let _ = writeln!(
@@ -948,6 +949,12 @@ pub(crate) fn kit_role(token: &str) -> &'static str {
         _ => "",
     }
 }
+/// `raw` if it is a real colour, otherwise black. style.json can hold any text, and these colours
+/// are written straight into SVG and TSX files.
+fn safe_color(raw: &str) -> &str {
+    let t = raw.trim();
+    if crate::pack::parse_hex_rgba(t).is_some() { t } else { "#000000" }
+}
 pub(crate) fn component(s: &Scene, p: &StylePack, b: Rect) -> String {
     let mut out = format!(
         r#"import type {{ SVGProps }} from "react";
@@ -965,7 +972,7 @@ export default function AtomicMark({{useKitColors = {}, ...props}}: AtomicMarkPr
         b.height()
     );
     let kit_color = |token: &str| {
-        let hex = p.palette.get(token).unwrap_or(token);
+        let hex = safe_color(p.palette.get(token).unwrap_or(token));
         let role = kit_role(token);
         if role.is_empty() {
             format!(
@@ -1079,19 +1086,52 @@ pub fn transition(
     movie(&clip.sample(0)?, p, path, ext, scale, clear, Some(clip))
 }
 /// The command that installs FFmpeg on this system. Atomic only ever shows it.
-pub const FFMPEG_INSTALL: &str = if cfg!(windows) {
-    "winget install Gyan.FFmpeg"
-} else if cfg!(target_os = "macos") {
-    "brew install ffmpeg"
-} else {
-    "sudo apt install ffmpeg"
-};
-fn ffmpeg() -> &'static str {
-    if cfg!(target_os = "macos") && Path::new("/opt/homebrew/bin/ffmpeg").exists() {
-        "/opt/homebrew/bin/ffmpeg"
+pub fn ffmpeg_install() -> &'static str {
+    if cfg!(windows) {
+        "winget install Gyan.FFmpeg"
+    } else if cfg!(target_os = "macos") {
+        "brew install ffmpeg"
     } else {
-        "ffmpeg"
+        linux_ffmpeg_install(|p| Path::new(p).exists())
     }
+}
+fn linux_ffmpeg_install(exists: impl Fn(&str) -> bool) -> &'static str {
+    [
+        ("/usr/bin/apt", "sudo apt install ffmpeg"),
+        ("/usr/bin/dnf", "sudo dnf install ffmpeg-free"),
+        ("/usr/bin/pacman", "sudo pacman -S ffmpeg"),
+        ("/usr/bin/zypper", "sudo zypper install ffmpeg"),
+    ]
+    .into_iter()
+    .find(|(tool, _)| exists(tool))
+    .map_or("sudo apt install ffmpeg", |(_, command)| command)
+}
+#[cfg(test)]
+#[test]
+fn ffmpeg_command_matches_the_linux_distribution() {
+    assert_eq!(linux_ffmpeg_install(|p| p == "/usr/bin/dnf"), "sudo dnf install ffmpeg-free");
+    assert_eq!(linux_ffmpeg_install(|p| p == "/usr/bin/pacman"), "sudo pacman -S ffmpeg");
+    assert_eq!(linux_ffmpeg_install(|_| false), "sudo apt install ffmpeg");
+}
+fn ffmpeg() -> &'static str {
+    find_ffmpeg(cfg!(target_os = "macos"), |p| Path::new(p).exists())
+}
+/// Mac apps opened from Finder don't get Homebrew's folders in their path: the first is Apple
+/// Silicon's, the second Intel's.
+fn find_ffmpeg(mac: bool, exists: impl Fn(&str) -> bool) -> &'static str {
+    ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+        .into_iter()
+        .find(|p| mac && exists(p))
+        .unwrap_or("ffmpeg")
+}
+#[cfg(test)]
+#[test]
+fn ffmpeg_is_found_in_both_homebrew_folders() {
+    let only = |path: &'static str| move |p: &str| p == path;
+    assert_eq!(find_ffmpeg(true, only("/usr/local/bin/ffmpeg")), "/usr/local/bin/ffmpeg");
+    assert_eq!(find_ffmpeg(true, |_| true), "/opt/homebrew/bin/ffmpeg");
+    assert_eq!(find_ffmpeg(true, |_| false), "ffmpeg");
+    assert_eq!(find_ffmpeg(false, |_| true), "ffmpeg");
 }
 fn ffmpeg_command(program: &str) -> Command {
     #[allow(unused_mut)]
@@ -1106,7 +1146,8 @@ fn ffmpeg_command(program: &str) -> Command {
 fn ffmpeg_error(e: std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::NotFound {
         format!(
-            "Video export needs FFmpeg, which Atomic can't find on this computer. To install it, run: {FFMPEG_INSTALL}. Then restart Atomic."
+            "Video export needs FFmpeg, which Atomic can't find on this computer. To install it, run: {}. Then restart Atomic.",
+            ffmpeg_install()
         )
     } else {
         format!("Video export needs FFmpeg, and it could not start: {e}")
@@ -1254,9 +1295,9 @@ mod tests {
     fn a_missing_ffmpeg_says_how_to_get_it() {
         let gone = ffmpeg_command("atomic-no-such-ffmpeg").spawn().unwrap_err();
         let msg = ffmpeg_error(gone);
-        assert!(msg.contains("needs FFmpeg") && msg.contains(FFMPEG_INSTALL), "{msg}");
+        assert!(msg.contains("needs FFmpeg") && msg.contains(ffmpeg_install()), "{msg}");
         let other = ffmpeg_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        assert!(!other.contains(FFMPEG_INSTALL), "{other}");
+        assert!(!other.contains(ffmpeg_install()), "{other}");
     }
     fn gradient_scene(radial: bool) -> Scene {
         use crate::ramp::{Ramp, Stop};
@@ -1777,4 +1818,27 @@ pub(crate) fn tokens(p: &StylePack) -> Result<Vec<u8>, String> {
     root["lighting"]["world"] = json!({"$type":"color","$value":"{semantic.surface-canvas}"});
     let data: Value = root;
     serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn style_colors_cannot_add_code_to_svg_or_tsx() {
+    let mut p = crate::pack::editorial_warm();
+    let evil = "#fff\"/><script>alert(1)</script>\"}{alert(1)}";
+    p.palette.bg = evil.into();
+    p.palette.accent = evil.into();
+    let mut s = Scene::default();
+    let mut n = crate::scene::Node::new("Square", 0., 0.);
+    n.fill = "accent".into();
+    s.add(n);
+    let tsx = component(&s, &p, Rect::new(0., 0., 10., 10.));
+    assert!(!tsx.contains("alert"), "{tsx}");
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([9, 9, 9, 255]));
+    let svg = ascii_svg(&img, 16, AsciiStyle::Classic, Some(evil));
+    assert!(!svg.contains("script"), "{svg}");
+
+    // Real colours stay as written.
+    p.palette.accent = "#1374AB80".into();
+    assert!(component(&s, &p, Rect::new(0., 0., 10., 10.)).contains("#1374AB80"));
+    assert!(ascii_svg(&img, 16, AsciiStyle::Classic, Some("#112233")).contains("fill=\"#112233\""));
 }

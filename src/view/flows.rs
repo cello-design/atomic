@@ -27,7 +27,13 @@ pub(super) fn reload(e: &mut editor::Editor) {
         return;
     };
     match crate::journey::load_flow(root) {
-        Ok(g) => {
+        Ok(disk) => {
+            // Edits that could not be saved yet stay.
+            let g = match (&e.flow_base, &e.flow_cache) {
+                (Some(base), Some(mine)) if mine != base => crate::journey::merge(base, mine, &disk).0,
+                _ => disk.clone(),
+            };
+            e.flow_base = Some(disk);
             if let Some(sel) = &e.flow_selected
                 && !g.nodes.iter().any(|n| &n.id == sel)
             {
@@ -40,6 +46,7 @@ pub(super) fn reload(e: &mut editor::Editor) {
         }
         Err(_) => {
             e.flow_cache = Some(JourneyGraph::default());
+            e.flow_base = None;
         }
     }
     bump(e);
@@ -106,15 +113,16 @@ pub(super) fn poll_thumbs(s: &mut State, tx: &mut Tx) -> bool {
     if e.flow_thumb_failed.as_ref() == Some(&rel) {
         return false;
     }
-    let path = root.join(&rel);
     let rel_send = rel.clone();
     let (tx_ch, rx_ch) = channel();
     e.flow_thumb_job = Some(rx_ch);
     e.flow_thumb_inflight = Some(rel);
     std::thread::spawn(move || {
-        let px = std::fs::read(&path)
+        // flow.json can come from anywhere, so its captures have to stay inside the project.
+        let px = crate::encoding::confine_existing_file(&root, std::path::Path::new(&rel_send))
+            .and_then(|path| crate::encoding::read_file_bounded(&path, crate::journey::MAX_CAPTURE_BYTES))
+            .and_then(|bytes| crate::image_asset::decode_preview(&bytes))
             .ok()
-            .and_then(|bytes| image::load_from_memory(&bytes).ok())
             .map(|im| {
                 let thumb = if im.width() > 1040 || im.height() > 640 {
                     im.thumbnail(1040, 640)
@@ -147,10 +155,17 @@ fn save_flow_state(s: &mut State, msg: &str) {
     let Some(flow) = s.editor.flow_cache.as_ref() else {
         return;
     };
-    match crate::journey::save_flow(&root, flow) {
-        Ok(_) => {
-            s.status = msg.to_owned();
-            s.tone = Tone::Good;
+    let base = s.editor.flow_base.clone().unwrap_or_default();
+    match crate::journey::save_over(&root, &base, flow) {
+        Ok((flow, clash)) => {
+            s.editor.flow_base = Some(flow.clone());
+            s.editor.flow_cache = Some(flow);
+            s.status = if clash {
+                "Yours was kept. Copy in .atomic-history/conflicts. An item you changed was also changed outside this window.".into()
+            } else {
+                msg.to_owned()
+            };
+            s.tone = if clash { Tone::Bad } else { Tone::Good };
         }
         Err(err) => {
             s.status = err;
@@ -208,7 +223,8 @@ fn add_node(s: &mut State, kind: FlowNodeKind) {
         && flow.nodes.iter().any(|n| n.id == from)
     {
         flow.edges.push(FlowEdge {
-            id: format!("e-{}", flow.edges.len() + 1),
+            // Not a count: an agent adding a link at the same time must not get the same id.
+            id: crate::moodboard::new_id("e"),
             from,
             to: id.clone(),
             label: "Next".into(),
@@ -219,14 +235,17 @@ fn add_node(s: &mut State, kind: FlowNodeKind) {
     save_flow_state(s, "Flow node added");
 }
 
+/// Adds a step from the command palette, in the Flows workspace where it can be seen.
+pub(super) fn add_step(s: &mut State, decision: bool) {
+    workspace::switch(s, workspace::Tab::Flows);
+    add_node(s, if decision { FlowNodeKind::Decision } else { FlowNodeKind::Frame });
+}
+
 fn attach_capture_dialog(s: &mut State, node_id: String, mode: &'static str) {
-    let Some(file) = rfd::FileDialog::new()
+    let dialog = rfd::FileDialog::new()
         .set_title(format!("Attach {mode} built capture"))
-        .add_filter("Images", &["webp", "png", "jpg", "jpeg"])
-        .select_file()
-    else {
-        return;
-    };
+        .add_filter("Images", &["webp", "png", "jpg", "jpeg"]);
+    crate::headless::ask(s, dialog, |d| d.select_file(), move |s, file| {
     let Some(root) = s.editor.file.parent().map(PathBuf::from) else {
         return;
     };
@@ -244,9 +263,10 @@ fn attach_capture_dialog(s: &mut State, node_id: String, mode: &'static str) {
             s.tone = Tone::Bad;
         }
     }
+    });
 }
 
-fn export_journey_now(s: &mut State, publish_tabor: bool) {
+fn export_journey_now(s: &mut State) {
     let Some(root) = s.editor.file.parent().map(PathBuf::from) else {
         return;
     };
@@ -254,37 +274,13 @@ fn export_journey_now(s: &mut State, publish_tabor: bool) {
         reload(&mut s.editor);
     }
     let out_path = root.join(".atomic-generated").join("journey.html");
-    let title = s
-        .editor
-        .flow_cache
-        .as_ref()
-        .map(|f| f.title.clone())
-        .unwrap_or_else(|| s.pack().name.clone());
     let scene = s.editor.scene.clone();
     let pack = s.pack().clone();
-    let project_id = scene.project_id.clone();
 
     workspace::start_export(s, "journey_html", move || {
         let (written, bytes) = crate::journey::write_journey_html(&root, &scene, &pack, &out_path)?;
-        if publish_tabor {
-            match crate::inspiration::publish_tabor_snapshot(
-                "journey_preview",
-                &title,
-                &project_id,
-                &written,
-            ) {
-                Ok(url_msg) => Ok((written, url_msg)),
-                Err(err) => Ok((
-                    written.clone(),
-                    format!("Exported local journey.html ({bytes} B) · Tabor publish skipped ({err})"),
-                )),
-            }
-        } else {
-            Ok((
-                written.clone(),
-                format!("Exported {} ({bytes} B)", written.display()),
-            ))
-        }
+        let msg = format!("Exported {} ({bytes} B)", written.display());
+        Ok((written, msg))
     });
 }
 
@@ -386,19 +382,9 @@ pub(super) fn view(s: &State, width: f32) -> El {
             button(
                 "flow-export-html",
                 "Export HTML",
-                Kind::Plain,
-                e.job.is_none(),
-                |s| export_journey_now(s, false),
-            )
-            .px(10.),
-        )
-        .child(
-            button(
-                "flow-publish-tabor",
-                "Publish to Tabor",
                 Kind::Primary,
                 e.job.is_none(),
-                |s| export_journey_now(s, true),
+                export_journey_now,
             )
             .px(10.),
         );
@@ -607,7 +593,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
                     let g = ensure_flow(&mut s.editor);
                     let idx = g.branches.len() + 1;
                     g.branches.push(FlowBranchGroup {
-                        id: format!("b-{idx}"),
+                        id: crate::moodboard::new_id("b"),
                         label: format!("Branch {idx}"),
                         collapsed: false,
                         node_ids: vec![nid_br.clone()],
@@ -775,6 +761,56 @@ pub(super) fn view(s: &State, width: f32) -> El {
 
 #[cfg(test)]
 #[test]
+fn saving_the_flow_keeps_what_an_agent_saved() {
+    let mut s = latency::identity();
+    let root = std::env::temp_dir().join(format!("atomic-flow-merge-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&root).unwrap();
+    s.editor.file = root.join("atomic.json");
+    workspace::switch(&mut s, workspace::Tab::Flows);
+    add_node(&mut s, FlowNodeKind::Note);
+    add_node(&mut s, FlowNodeKind::Note);
+    let agent = |change: &dyn Fn(&mut JourneyGraph)| {
+        let mut flow = crate::journey::load_flow(&root).unwrap();
+        change(&mut flow);
+        crate::journey::save_flow(&root, &flow).unwrap();
+    };
+    agent(&|flow| {
+        let (mut node, mut edge) = (flow.nodes[0].clone(), flow.edges[0].clone());
+        node.id = "theirs".into();
+        edge.id = "e-2".into();
+        edge.to = "theirs".into();
+        flow.nodes.push(node);
+        flow.edges.push(edge);
+    });
+    add_node(&mut s, FlowNodeKind::Note);
+    let disk = crate::journey::load_flow(&root).unwrap();
+    assert_eq!((disk.nodes.len(), disk.edges.len()), (4, 3));
+    assert!(disk.nodes.iter().any(|n| n.id == "theirs"));
+    assert_eq!(s.editor.flow_cache.as_ref(), Some(&disk), "the agent's step shows up here too");
+
+    // An edit that could not be saved survives coming back to the tab.
+    let lock = crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy").unwrap();
+    add_node(&mut s, FlowNodeKind::Note);
+    assert_eq!(s.tone, Tone::Bad);
+    drop(lock);
+    agent(&|flow| flow.title = "Renamed".into());
+    reload(&mut s.editor);
+    let flow = s.editor.flow_cache.as_ref().unwrap();
+    assert_eq!((flow.nodes.len(), flow.title.as_str()), (5, "Renamed"));
+    add_node(&mut s, FlowNodeKind::Note);
+    assert_eq!(crate::journey::load_flow(&root).unwrap().nodes.len(), 6);
+
+    // A damaged file is copied before an edit replaces it.
+    std::fs::write(root.join("flow.json"), b"{bad").unwrap();
+    add_node(&mut s, FlowNodeKind::Note);
+    assert_eq!(crate::journey::load_flow(&root).unwrap().nodes.len(), 7);
+    let kept = std::fs::read_dir(root.join(".atomic-history/damaged")).unwrap().flatten().next().unwrap();
+    assert_eq!(std::fs::read(kept.path()).unwrap(), b"{bad");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
 fn broken_capture_stops_retrying_until_reselected() {
     let mut s = latency::identity();
     let root = s.editor.file.parent().unwrap().to_owned();
@@ -803,6 +839,49 @@ fn broken_capture_stops_retrying_until_reselected() {
             assert!(!poll_thumbs(&mut s, &mut tx));
             assert!(s.editor.flow_thumb_job.is_none());
         }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn captures_outside_the_project_are_not_loaded() {
+    let mut s = latency::identity();
+    let root = std::env::temp_dir().join(format!("atomic-flow-guard-{}", uuid::Uuid::new_v4().simple()));
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    s.editor.file = project.join("atomic.json");
+    s.editor.tab = workspace::Tab::Flows;
+    let secret = root.join("secret.png");
+    image::RgbaImage::new(8, 8).save(&secret).unwrap();
+    image::RgbaImage::new(8, 8).save(project.join("own.png")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&secret, project.join("link.png")).unwrap();
+
+    for (rel, loads) in [
+        ("own.png".to_owned(), true),
+        ("../secret.png".to_owned(), false),
+        (secret.display().to_string(), false),
+        ("link.png".to_owned(), false),
+    ] {
+        let mut flow = JourneyGraph::default();
+        flow.nodes.push(FlowNode {
+            id: "test".into(), title: "Test".into(), kind: FlowNodeKind::Capture,
+            subtitle: None, frame_uid: None, route: None, x: 0., y: 0.,
+            captures: crate::journey::CaptureSlots { light: Some(rel.clone()), dark: None },
+        });
+        s.editor.flow_selected = Some("test".into());
+        s.editor.flow_cache = Some(flow);
+        s.editor.flow_thumb_failed = None;
+        let mut tx = Tx::default();
+        poll_thumbs(&mut s, &mut tx);
+        for _ in 0..5000 {
+            if s.editor.flow_thumb_job.is_none() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            poll_thumbs(&mut s, &mut tx);
+        }
+        assert!(s.editor.flow_thumb_job.is_none());
+        assert_eq!(s.editor.flow_thumbs.contains_key(&rel), loads, "{rel}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }

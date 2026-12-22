@@ -10,8 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://atomic.cello.design/releases/v0.1.1/Atomic-macos-arm64.zip"><img src=".github/readme/download-mac.png" height="44" alt="Download for Mac"></a>&nbsp;
-  <a href="https://atomic.cello.design/releases/v0.1.1/Atomic-windows-x64.zip"><img src=".github/readme/download-win.png" height="44" alt="Download for Windows"></a>
+  <a href="https://atomic.cello.design/releases/v0.1.2/Atomic-macos-arm64.zip"><img src=".github/readme/download-mac.png" height="44" alt="Download for Mac"></a>&nbsp;
+  <a href="https://atomic.cello.design/releases/v0.1.2/Atomic-windows-x64.zip"><img src=".github/readme/download-win.png" height="44" alt="Download for Windows"></a>
+</p>
+
+<p align="center">
+  <b>Linux (testing, not stable yet):</b>
+  <a href="https://atomic.cello.design/releases/v0.1.2/atomic-0.1.2-x86_64-linux.AppImage">AppImage</a> ·
+  <a href="https://atomic.cello.design/releases/v0.1.2/atomic-0.1.2-x86_64-unknown-linux-gnu.tar.gz">tar.gz</a>
 </p>
 
 <p align="center">
@@ -74,7 +80,7 @@ You need a recent stable Rust (we build with 1.99), and:
 
 - **Mac:** Xcode Command Line Tools (`xcode-select --install`)
 - **Windows:** Visual Studio Build Tools with the C++ workload
-- **Linux (testing, not stable yet):** a C compiler, a Vulkan driver and a Wayland desktop
+- **Linux (testing, not stable yet):** a C compiler, a Vulkan driver, and a Wayland or X11 desktop
 
 ```bash
 cargo test
@@ -93,15 +99,14 @@ Atomic makes no network calls on its own. These happen only when you ask:
 - checking GitHub for a new version
 - importing an image or reference from the web
 - AI review of a design, which needs your own Gemini API key and stops at a monthly spending limit
-- pairing one Mac and one PC over your own network
+- pairing one Mac and one PC over Tailscale (there is no pairing password, so pair only computers you trust)
 
 See [SECURITY.md](SECURITY.md) for how files, imports and shaders are checked, and how to report a problem privately.
 
 ## Known limits
 
-- The Windows download isn't signed yet, so Windows may warn you before it opens.
 - Mac builds are for Apple Silicon.
-- Linux is ready to test, but it isn't stable yet and there's no download. It builds from source and opens on Wayland desktops, but not on X11. If you try it, please [tell us what breaks](https://github.com/cello-design/atomic/issues).
+- Linux is ready to test, but it isn't stable yet. It needs a 64-bit Intel or AMD PC, glibc 2.35 or newer, a Vulkan or OpenGL driver, and a Wayland or X11 desktop. Install zenity before you use it: without it, Atomic can't ask you to save when you close, and closing twice loses unsaved changes. If you try it, please [tell us what breaks](https://github.com/cello-design/atomic/issues).
 - Animations export as video, not as code.
 - The Three.js export is a starting point. It doesn't include the whole design.
 
@@ -113,4 +118,4 @@ Bug reports and small, focused pull requests are welcome. Start with [CONTRIBUTI
 
 Atomic is [MIT licensed](LICENSE). Bundled fonts, libraries and pictures keep their own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [PROVENANCE.md](PROVENANCE.md).
 
-<p align="center">Designed and built by Cello + agents</p>
+<p align="center">Designed and built by <a href="https://cello.design">Cello</a> + agents</p>

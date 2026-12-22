@@ -34,7 +34,6 @@ pub(super) struct Shell {
     pub(super) os_reduce_motion: std::cell::Cell<bool>,
     pub(super) persist: bool,
     pub(super) popup: Option<Popup>,
-    pub(super) tip: Option<(String, String)>,
     pub(super) settings: bool,
     pub(super) home: home::Home,
     pub(super) rail_hidden: bool,
@@ -46,6 +45,8 @@ pub(super) struct Shell {
     /// Cached OS-keychain sealed status for `[byo, hosted]` decision slots.
     /// Refreshed only on Settings open, mode switch, save, or clear — never in `view()`.
     pub(super) decision_secret_sealed: [bool; 2],
+    /// Optional tools set up on this computer. Refreshed at launch and when Settings opens.
+    pub(super) setup: Setup,
     pub(super) palette: palette::PaletteState,
     pub(super) onboarding: onboarding::OnboardingState,
     pub(super) update: Option<crate::updater::UpdateStatus>,
@@ -56,6 +57,38 @@ pub(super) struct Shell {
     pub(super) update_check_job: Option<crate::updater::ReleaseCheckJob>,
     pub(super) update_countdown_until: Option<std::time::Instant>,
     pub(super) scheduler: editor::scheduler::FrameScheduler,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Setup {
+    pub(super) slate: bool,
+    pub(super) pairing: bool,
+    pub(super) hosted: bool,
+}
+
+/// Slate controls show only where a Slate job can really run: here, or on the paired PC.
+pub(super) fn has_slate(s: &State) -> bool {
+    s.shell.setup.slate
+        || s.editor.peer.as_ref().is_some_and(peer::Peer::is_client)
+        || s.editor.slate_context.is_some()
+}
+pub(super) fn has_pairing(s: &State) -> bool {
+    s.shell.setup.pairing || s.editor.peer.is_some()
+}
+pub(super) fn has_hosted_pass(s: &State) -> bool {
+    s.shell.setup.hosted
+        || s.shell.decision_secret_sealed[1]
+        || s.shell.prefs.hosted_decision_endpoint.is_some()
+        || s.shell.prefs.decision_mode == crate::recent::DecisionComputeMode::Hosted
+}
+fn refresh_setup(s: &mut State) {
+    let pairing = peer::configured();
+    s.shell.setup = Setup {
+        // The runner is Windows only. A Mac prepares jobs for the PC it is paired with.
+        slate: crate::slate::installed() || !cfg!(windows) && pairing,
+        pairing,
+        hosted: std::env::var_os("ATOMIC_HOSTED_DECISION_URL").is_some(),
+    };
 }
 
 impl Shell {
@@ -152,6 +185,7 @@ pub(super) fn title(path: &Path) -> String {
 
 pub(crate) fn initialize(s: &mut State) {
     let _ = chrome::load_user_theme();
+    refresh_setup(s);
     match Preferences::load() {
         Ok(prefs) => {
             if let crate::recent::PreviewBrowser::Custom { path } = &prefs.preview_browser {
@@ -319,7 +353,7 @@ pub(super) fn capture(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> Option<bool> 
         && !s.editor.help_open()
     {
         if !tx.key_repeat() {
-            s.shell.palette.open();
+            s.shell.palette.open(has_slate(s));
             tx.instant();
         }
         return Some(true);
@@ -329,7 +363,7 @@ pub(super) fn capture(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> Option<bool> 
         match action {
             keymap::Action::CommandPalette if s.shell.no_tabs => {
                 if !tx.key_repeat() {
-                    s.shell.palette.open();
+                    s.shell.palette.open(has_slate(s));
                     tx.instant();
                 }
                 return Some(true);
@@ -427,7 +461,6 @@ pub(super) fn folder_open(s: &State, file: &Path) -> bool {
 }
 fn dismiss(s: &mut State, tx: &mut Tx) {
     s.shell.popup = None;
-    s.shell.tip = None;
     tx.blur();
     tx.instant();
 }
@@ -444,7 +477,6 @@ pub(super) fn activate(s: &mut State, i: usize) -> bool {
         return false;
     }
     s.shell.popup = None;
-    s.shell.tip = None;
     s.shell.settings = false;
     s.shell.home.open = false;
     if i == s.shell.active {
@@ -490,9 +522,9 @@ pub(super) fn open_state(s: &mut State, mut next: Box<State>) {
         shell.active = 0;
         shell.home.open = false;
         shell.home.missing = None;
+        shell.home.failed = None;
         shell.settings = false;
         shell.popup = None;
-        shell.tip = None;
         next.shell = shell;
         *s = *next;
     } else {
@@ -514,6 +546,30 @@ pub(super) fn open_starter(s: &mut State, id: crate::starters::StarterId) {
     next.status = format!("Starter ready ({slug}) · Save to pick a project folder");
     next.tone = Tone::Good;
     open_state(s, next);
+}
+
+/// The project Atomic picks by itself at launch. If it can't be read, Atomic still opens, on Home
+/// with nothing open, and the files stay as they are.
+pub(crate) fn resume(style: &Path) -> State {
+    let file = style.with_file_name("atomic.json");
+    let opened = (|| {
+        let saved = style.exists();
+        let doc = if saved {
+            Document::open(style).map_err(|e| (style, e.to_string()))?
+        } else {
+            Document::new(style, editorial_warm())
+        };
+        let mut s = State::new(doc, saved);
+        editor::open(&mut s, file.clone()).map_err(|e| (file.as_path(), e))?;
+        Ok(s)
+    })();
+    opened.unwrap_or_else(|(path, err): (&Path, String)| {
+        let mut s = State::new(Document::new(Path::new(""), editorial_warm()), false);
+        s.editor.styles = false;
+        s.shell.no_tabs = true;
+        s.shell.home.failed = Some((path.to_path_buf(), err));
+        s
+    })
 }
 
 pub(super) fn open_path(s: &mut State, file: PathBuf, new: bool) -> Result<(), String> {
@@ -545,11 +601,6 @@ pub(super) fn open_path(s: &mut State, file: PathBuf, new: bool) -> Result<(), S
     if !new && !file.is_file() {
         return Err("Project missing · Choose a folder containing atomic.json".into());
     }
-    let vault_note = if !new {
-        crate::vault::ensure_latest_before_open(&file)
-    } else {
-        None
-    };
     let saved = style.try_exists().map_err(|err| err.to_string())?;
     let doc = if saved {
         Document::open(&style).map_err(|e| e.to_string())?
@@ -557,11 +608,10 @@ pub(super) fn open_path(s: &mut State, file: PathBuf, new: bool) -> Result<(), S
         Document::new(&style, editorial_warm())
     };
     let mut next = Box::new(State::new(doc, saved));
-    editor::open(&mut next, file)?;
-    if let Some(note) = vault_note {
-        next.status = note;
-        next.tone = Tone::Good;
+    if !new {
+        next.vault_pull = crate::vault::pull_newer_async(&file);
     }
+    editor::open(&mut next, file)?;
     if new {
         next.editor.scene = Scene::default();
         next.editor.sel = None;
@@ -582,6 +632,7 @@ fn close_active(s: &mut State, tx: &mut Tx) {
         return;
     }
     if !movable(s) || editor::confirm_close(s) != rune::CloseResponse::Close {
+        crate::headless::close_after_answer(close_active);
         return;
     }
     let closed_tab_id = s.tab_id;
@@ -617,20 +668,50 @@ fn close_active(s: &mut State, tx: &mut Tx) {
 
 pub(super) fn close_all(s: &mut State) -> rune::CloseResponse {
     use rune::CloseResponse::{Close, Defer};
+    crate::pages::finish_remembering();
     if s.shell.no_tabs {
         return Close;
     }
+    let again: fn(&mut State, &mut Tx) = |s, tx| {
+        if close_all(s) == Close {
+            tx.close_window();
+        }
+    };
     if editor::confirm_close(s) == Defer {
+        crate::headless::close_after_answer(again);
         return Defer;
     }
     for i in 0..s.shell.parked.len() {
         if editor::confirm_close(&mut s.shell.parked[i]) == Defer {
+            crate::headless::close_after_answer(again);
             activate(s, i + usize::from(i >= s.shell.active));
             return Defer;
         }
     }
     // Detached requests are owned by their project inbox until explicit resolution.
     Close
+}
+
+/// Saves every tab with unsaved work before a restart. Stops on the first tab that is busy or
+/// could not be saved, brings it to the front with its own message, and returns false.
+pub(super) fn save_all(s: &mut State) -> bool {
+    crate::pages::finish_remembering();
+    if s.shell.no_tabs {
+        return true;
+    }
+    for i in 0..tab_count(s) {
+        let tab = if i == s.shell.active {
+            &mut *s
+        } else {
+            let at = i - usize::from(i > s.shell.active);
+            &mut *s.shell.parked[at]
+        };
+        if !editor::save_before_restart(tab) {
+            activate(s, i);
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn focus(s: &mut State, focused: bool, tx: &mut Tx) {
@@ -658,9 +739,19 @@ pub(crate) fn visibility(s: &mut State, visible: bool, tx: &mut Tx) {
 }
 
 pub(super) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let answered = crate::headless::finish_dialog(s);
+    if answered {
+        crate::headless::finish_close(s, tx);
+    }
+    if crate::headless::take_dialog_failure() {
+        editor::report(s, Err(crate::headless::NO_FILE_WINDOW.into()));
+    }
+    if crate::headless::dialog_open() {
+        tx.wake_after(std::time::Duration::from_millis(50));
+    }
     if s.shell.prefs.gaming_sleep_mode {
         s.shell.scheduler.clear_for_sleep();
-        return false;
+        return answered;
     }
     let now = std::time::Instant::now();
     let vis = editor::scheduler::Visibility::from_state(s);
@@ -695,6 +786,45 @@ pub(super) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    if home::poll_vault_open(s, tx) {
+        sched.mark_dirty(
+            editor::scheduler::Owner::Shell,
+            editor::scheduler::Region::Chrome,
+            editor::scheduler::WakeReason::BackgroundJob,
+            vis,
+        );
+    }
+    if let Some(note) = crate::vault::take_note_for(&s.editor.file) {
+        s.status = note;
+        s.tone = Tone::Bad;
+        sched.mark_dirty(
+            editor::scheduler::Owner::Shell,
+            editor::scheduler::Region::Chrome,
+            editor::scheduler::WakeReason::BackgroundJob,
+            vis,
+        );
+    }
+    let pulled = s.vault_pull.as_ref().map(std::sync::mpsc::Receiver::try_recv);
+    if let Some(Ok(note)) = &pulled {
+        editor::report(s, Ok(note.clone()));
+    }
+    if pulled.is_some_and(|got| got != Err(std::sync::mpsc::TryRecvError::Empty)) {
+        s.vault_pull = None;
+        sched.mark_dirty(
+            editor::scheduler::Owner::Shell,
+            editor::scheduler::Region::Chrome,
+            editor::scheduler::WakeReason::BackgroundJob,
+            vis,
+        );
+    }
+    if editor::poll_image_take(s) {
+        sched.mark_dirty(
+            active_owner,
+            editor::scheduler::Region::Canvas,
+            editor::scheduler::WakeReason::BackgroundJob,
+            vis,
+        );
+    }
     if picker::poll(s, tx) {
         sched.mark_dirty(
             editor::scheduler::Owner::Shell,
@@ -711,7 +841,7 @@ pub(super) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 
     let dirty = sched.finish_tick(t, now, tx);
     s.shell.scheduler = sched;
-    dirty
+    dirty || answered
 }
 
 pub(super) fn preview(s: &mut State, name: &str) {
@@ -723,7 +853,7 @@ pub(super) fn preview(s: &mut State, name: &str) {
             s.shell.settings = true;
             s.shell.section = match &name[9..] {
                 "projects"=>Projects, "export"=>ExportPreview, "keys"=>Keys,
-                "devices"=>Devices, "publish"=>Publishing, "help"=>Help, _=>Canvas,
+                "devices"=>Devices, "help"=>Help, _=>Canvas,
             };
         }
         "comments"=>s.editor.page.comments.open=true,

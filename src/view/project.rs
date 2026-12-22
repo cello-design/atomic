@@ -28,7 +28,7 @@ impl PartialEq for Baseline {
     }
 }
 fn optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::read(path) {
+    match crate::encoding::read_limited(path, crate::encoding::MAX_SCENE_BYTES) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("Cannot read {} · {err}", path.display())),
@@ -81,17 +81,49 @@ impl Baseline {
         })
     }
 }
+#[cfg(test)]
 pub(super) fn key() -> String {
     crate::encoding::history_key()
 }
-fn history_dir(path: &Path) -> std::path::PathBuf {
-    crate::pages::project_root_for(path)
-        .map(|r| r.join(".atomic-history"))
-        .unwrap_or_else(|| path.with_file_name(".atomic-history"))
+
+/// Artwork, style and the bytes both came from, read as one state for a page switch.
+struct PageOnDisk {
+    stamp: (u64, u128, u64, u128),
+    disk: Baseline,
+    scene: Scene,
+    /// `None` when the project has no `style.json` yet.
+    doc: Option<Document>,
+}
+
+fn read_page(path: &Path, root: &Path) -> Result<PageOnDisk, String> {
+    // Only a project that was saved before has a writer to wait for.
+    let _lock = if crate::history::dir(path).is_dir() { Some(guard(path)?) } else { None };
+    // Taken first: a later write leaves the stamp stale, so the next poll picks it up.
+    let stamp = disk_stamp(path);
+    let disk = Baseline::read(path)?;
+    let artwork = disk.artwork.as_deref().ok_or("The page file is missing")?;
+    let mut scene: Scene = serde_json::from_slice(artwork).map_err(|e| e.to_string())?;
+    scene.root = Some(root.to_path_buf());
+    let doc = match disk.style {
+        Some(_) => Some(Document::open(&root.join("style.json")).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    if Baseline::read(path)? != disk {
+        return Err("The project is being saved. Try again.".into());
+    }
+    Ok(PageOnDisk { stamp, disk, scene, doc })
+}
+
+/// Shows the style that belongs to the baseline just loaded, so a later save can't write an older one.
+fn adopt_style(s: &mut State, doc: Option<Document>) {
+    if let Some(doc) = doc {
+        s.saved = Some(doc.pack.clone());
+        s.doc = doc;
+    }
 }
 
 fn guard(path: &Path) -> Result<crate::pack::SaveLock, String> {
-    crate::pack::SaveLock::acquire(&history_dir(path), "Another window is saving this project. Try again.")
+    crate::pack::SaveLock::acquire(&crate::history::dir(path), "Another window is saving this project. Try again.")
 }
 
 pub(super) fn save(s: &mut State) -> Result<String, String> {
@@ -131,15 +163,15 @@ pub(super) fn save(s: &mut State) -> Result<String, String> {
         Ok(())
     })();
     if let Err(err) = write {
-        let recovery = root
-            .join(".atomic-history")
-            .join(format!("{}-unsaved.json", key()));
+        let recovery = crate::history::new_path(&path, "unsaved");
         if fs::rename(&snapshot, &recovery).is_ok() {
             s.editor.versions.insert(0, recovery)
         }
         return Err(format!("Save failed · {err}"));
     }
     s.editor.versions.insert(0, snapshot);
+    let gone = crate::history::prune(&path);
+    s.editor.versions.retain(|version| !gone.contains(version));
     s.editor.baseline = Baseline {
         artwork: Some(art),
         style: Some(style_bytes),
@@ -152,9 +184,6 @@ pub(super) fn save(s: &mut State) -> Result<String, String> {
     s.editor.changed = false;
     crate::article::refresh(&root, &s.editor.scene, &s.doc.pack)
         .map_err(|err| format!("Artwork saved. Reference update failed · {err}"))?;
-    crate::shelf::refresh(&root, &s.editor.scene, &s.doc.pack)
-        .map_err(|err| format!("Artwork saved. Tabor draft failed · {err}"))?;
-    publish::saved(&mut s.editor);
     if path
         .file_name()
         .and_then(|n| n.to_str())
@@ -166,16 +195,18 @@ pub(super) fn save(s: &mut State) -> Result<String, String> {
     Ok(format!("Saved {}", path.display()))
 }
 
-pub(super) fn load_pages(e: &mut editor::Editor) {
+/// Leaves the list as it was when `pages.json` can't be read.
+pub(super) fn load_pages(e: &mut editor::Editor) -> Result<(), String> {
     let Some(root) = crate::pages::project_root_for(&e.file) else {
         e.page.pages = crate::pages::PageManifest::default();
-        return;
+        return Ok(());
     };
-    let mut manifest = crate::pages::load_manifest(&root);
+    let mut manifest = crate::pages::read_manifest(&root)?;
     if let Some(found) = manifest.find_by_file(&root, &e.file) {
         manifest.active = found.id.clone();
     }
     e.page.pages = manifest;
+    Ok(())
 }
 
 /// Active canvas only. Poll the sidecar independently of reload, Home and activity
@@ -299,16 +330,7 @@ pub(super) fn switch_page(s: &mut State, page_id: &str) -> Result<(), String> {
     if s.editor.pending.is_some() || s.editor.job.is_some() {
         return Err("Finish or cancel the active job before switching pages".into());
     }
-    let fresh_manifest = crate::pages::load_manifest(&root);
-    if fresh_manifest.pages.len() > s.editor.page.pages.pages.len()
-        || fresh_manifest.find(page_id).is_some()
-    {
-        let prev_active = s.editor.page.pages.active.clone();
-        s.editor.page.pages = fresh_manifest;
-        if s.editor.page.pages.find(&prev_active).is_some() {
-            s.editor.page.pages.active = prev_active;
-        }
-    }
+    load_pages(&mut s.editor)?;
     let meta = s
         .editor
         .page
@@ -316,24 +338,26 @@ pub(super) fn switch_page(s: &mut State, page_id: &str) -> Result<(), String> {
         .find(page_id)
         .cloned()
         .ok_or_else(|| format!("Page '{page_id}' not found"))?;
-    let target_file = root.join(&meta.file);
+    let target_file = s
+        .editor
+        .page
+        .pages
+        .page_path(&root, &meta.id)
+        .ok_or_else(|| format!("Page '{}' is not inside this project", meta.name))?;
     let pending_act = s.editor.page.page_activity.get(&meta.id).cloned();
     if target_file == s.editor.file {
         // Reload fresh external disk edits if clean, then re-frame the canvas so clicks always give visual feedback.
         if !s.editor.changed && !s.dirty()
-            && let Ok(bytes) = fs::read(&target_file)
-            && let Ok(mut next_scene) = serde_json::from_slice::<Scene>(&bytes)
+            && let Ok(PageOnDisk { stamp, disk, scene: mut next_scene, doc }) = read_page(&target_file, &root)
         {
-            next_scene.root = Some(root.clone());
             if next_scene.project_id.trim().is_empty() {
                 next_scene.project_id = s.editor.scene.project_id.clone();
             }
-            if next_scene.validate().is_ok()
-                && let Ok(baseline) = Baseline::read(&target_file)
-            {
+            if next_scene.validate().is_ok() {
                 s.editor.scene = next_scene;
-                s.editor.baseline = baseline;
-                s.editor.last_disk_stamp = Some(disk_stamp(&s.editor.file));
+                s.editor.baseline = disk;
+                s.editor.last_disk_stamp = Some(stamp);
+                adopt_style(s, doc);
             }
         }
         s.editor.live_motion.reset();
@@ -351,33 +375,30 @@ pub(super) fn switch_page(s: &mut State, page_id: &str) -> Result<(), String> {
     if s.editor.changed || s.dirty() {
         let _ = save(s)?;
     }
-    let bytes = fs::read(&target_file)
+    let PageOnDisk { stamp, disk: baseline, scene: mut next_scene, doc } = read_page(&target_file, &root)
         .map_err(|e| format!("Cannot open page '{}': {e}", meta.name))?;
-    let mut next_scene: Scene = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("Invalid page '{}': {e}", meta.name))?;
     // Self-heal legacy pages created before pages::add_page preserved node.name == "Frame".
     for node in next_scene.nodes.values_mut() {
         if node.frame_title.is_some() && !node.is_frame() {
             node.name = "Frame".into();
         }
     }
-    next_scene.root = Some(root.clone());
     if next_scene.project_id.trim().is_empty() {
         next_scene.project_id = s.editor.scene.project_id.clone();
     }
     next_scene.validate()?;
-    let baseline = Baseline::read(&target_file)?;
     editor::stop_prototype(s);
     s.editor.file = target_file;
     s.editor.scene = next_scene;
     s.editor.baseline = baseline;
+    adopt_style(s, doc);
     s.editor.changed = false;
     s.editor.undo.clear();
     s.editor.redo.clear();
     s.editor.sel = None;
     s.editor.extra.clear();
     s.editor.reset_navigation();
-    s.editor.last_disk_stamp = Some(disk_stamp(&s.editor.file));
+    s.editor.last_disk_stamp = Some(stamp);
     s.editor.page.pages.active = meta.id.clone();
     s.editor.live_motion.reset();
     s.editor.external_cursors.clear();
@@ -389,9 +410,11 @@ pub(super) fn switch_page(s: &mut State, page_id: &str) -> Result<(), String> {
         s.editor.clear_edit_markers();
     }
     if s.editor.page.pages.pages.len() > 1 {
-        let _ = crate::pages::save_manifest(&root, &s.editor.page.pages);
+        crate::pages::remember_active(&root, &meta.id);
     }
-    workspace::load(&mut s.editor);
+    // The page's versions and exports can take a while to list. They follow right after it shows.
+    workspace::Metadata::default().apply(&mut s.editor);
+    refresh::list_history_soon(s);
     s.editor.reset();
     s.status = format!("Switched to page · {}", meta.name);
     s.tone = Tone::Quiet;
@@ -659,7 +682,10 @@ pub(super) fn poll_external_sync(
         let mkey = file_stamp(&root.join(crate::pages::MANIFEST_FILE));
         if mkey != s.editor.page.pages_manifest_stamp {
             s.editor.page.pages_manifest_stamp = mkey;
-            load_pages(&mut s.editor);
+            if let Err(err) = load_pages(&mut s.editor) {
+                editor::report(s, Err(err));
+                return true;
+            }
         }
         let akey = file_stamp(&crate::recent::activity_file_for(&root));
         if akey.0 > 0 && akey != s.editor.page.activity_stamp {
@@ -710,9 +736,14 @@ pub(super) fn poll_external_sync(
                     .message
                     .clone()
                     .unwrap_or_else(|| format!("Checked GitHub Releases ({})", upd.available_version));
-                if upd.should_show_capsule() {
+                // Save every answer so an old notice cannot return, but keep a build that is
+                // already waiting on this computer.
+                let waiting = s.shell.update.as_ref().is_some_and(|u| u.ready_to_restart());
+                if upd.should_show_capsule() || !waiting {
                     let _ = crate::updater::save_status(&upd);
                     s.shell.update_stamp = crate::updater::status_mtime_key();
+                }
+                if upd.should_show_capsule() {
                     s.shell.update_postponed = false;
                 }
                 s.shell.update = Some(upd);
@@ -880,31 +911,92 @@ fn apply_snapshot(s: &mut State, next: refresh::Snapshot) -> bool {
     true
 }
 
-pub(super) fn copy_to(s: &mut State, dir: &Path) -> Result<(), String> {
-    if s.editor.job.is_some() || s.editor.publication.running() || s.editor.peer.is_some() || s.editor.session.is_some() {
+/// Folders and files a copy leaves behind: history, sessions, and what only fits the original.
+fn stays_behind(name: &str) -> bool {
+    matches!(
+        name,
+        ".atomic-history" | ".atomic-session" | ".atomic-journal" | ".atomic-generated" | ".atomic-sync"
+            | ".git" | "node_modules"
+    ) || name.starts_with(".atomic-exports.")
+}
+
+/// Every project file under `root` as a relative path, plus how many links were left out.
+fn project_files(root: &Path, skip: &Path) -> Result<(Vec<PathBuf>, usize), String> {
+    let (mut files, mut links) = (Vec::new(), 0);
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let unreadable = |e: std::io::Error| format!("Cannot copy {} · {e}", folder.display());
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            // A project that was never saved has no folder yet.
+            Err(e) if e.kind() == ErrorKind::NotFound && folder == root => break,
+            Err(e) => return Err(unreadable(e)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(unreadable)?;
+            let (path, kind) = (entry.path(), entry.file_type().map_err(unreadable)?);
+            if stays_behind(&entry.file_name().to_string_lossy()) || path == skip {
+                continue;
+            }
+            if kind.is_dir() {
+                folders.push(path);
+            } else if kind.is_file() {
+                files.push(path.strip_prefix(root).map_err(|e| e.to_string())?.to_path_buf());
+            } else {
+                links += 1;
+            }
+        }
+    }
+    Ok((files, links))
+}
+
+/// Saves the whole project into `dir` and moves this window there. Returns how many links it
+/// did not follow.
+pub(super) fn copy_to(s: &mut State, dir: &Path) -> Result<usize, String> {
+    if s.editor.job.is_some() || s.editor.peer.is_some() || s.editor.session.is_some() {
         return Err("Finish exporting and leave shared sessions before saving a copy".into());
     }
-    let file = dir.join("atomic.json");
-    if navigation::folder_open(s,&file) || file.exists() || dir.join("style.json").exists() || dir.join(".atomic-history").exists() {
+    let main = dir.join("atomic.json");
+    if navigation::folder_open(s,&main) || main.exists() || dir.join("style.json").exists() || dir.join(".atomic-history").exists() {
         return Err("Pick a new folder for this copy".into());
     }
     let mut copy = State::new(
         Document::new(&dir.join("style.json"), s.pack().clone()),
         false,
     );
-    copy.editor.file = file;
+    let root = crate::pages::project_root_for(&s.editor.file).ok_or("Save this project first")?;
+    let page = s.editor.file.strip_prefix(&root).map_err(|e| e.to_string())?;
+    copy.editor.file = dir.join(page);
     copy.editor.scene = s.editor.scene.clone();
     copy.editor.scene.project_id = uuid::Uuid::new_v4().simple().to_string();
-    crate::references::copy_all(
-        s.editor.file.parent().unwrap(),
-        dir,
-        &copy.editor.scene.media_refs,
-    )?;
-    crate::image_asset::copy_all(
-        s.editor.file.parent().unwrap(),
-        dir,
-        &copy.editor.scene,
-    )?;
+    for rel in crate::pages::scene_asset_rels(&copy.editor.scene) {
+        crate::image_asset::safe_relative_path(&root, &rel)?;
+    }
+    for photo in &copy.editor.scene.media_refs {
+        crate::references::read(&root, photo)?;
+    }
+    let (mut files, links) = project_files(&root, dir)?;
+    // This page and the style are written last, from what is on screen.
+    files.retain(|rel| rel != page && rel != Path::new("style.json"));
+    if let Some(taken) = files.iter().find(|rel| dir.join(rel).exists()) {
+        return Err(format!("Pick an empty folder for this copy. {} is already there.", taken.display()));
+    }
+    let old_id = s.editor.scene.project_id.trim();
+    for rel in &files {
+        let (from, to) = (root.join(rel), dir.join(rel));
+        let failed = |e: std::io::Error| format!("Copy stopped at {} · {e}", rel.display());
+        fs::create_dir_all(to.parent().unwrap_or(dir)).map_err(failed)?;
+        // Pages, comments and alternatives name the project they belong to.
+        let named = old_id.len() == 32 && rel.extension().is_some_and(|ext| ext == "json" || ext == "jsonl");
+        match named.then(|| fs::read_to_string(&from)) {
+            Some(Ok(text)) if text.contains(old_id) => {
+                atomic_write(&to, text.replace(old_id, &copy.editor.scene.project_id).as_bytes()).map_err(failed)?;
+            }
+            _ => {
+                fs::copy(&from, &to).map_err(failed)?;
+            }
+        }
+    }
     copy.editor.scene.root = Some(dir.to_path_buf());
     save(&mut copy)?;
     // Changing folders must not redirect pending requests, undo history or exports.
@@ -927,27 +1019,29 @@ pub(super) fn copy_to(s: &mut State, dir: &Path) -> Result<(), String> {
     super::agent::discard(e);
     e.sequence = None;
     e.reset_navigation();
+    let _ = load_pages(e);
     workspace::load(e);
-    publish::load(e);
     navigation::remember_project(s);
-    Ok(())
+    Ok(links)
 }
 pub(super) fn save_copy(s: &mut State) {
-    if let Some(dir) = rfd::FileDialog::new()
-        .set_title("Choose a new folder for this copy")
-        .select_folder()
-    {
+    let dialog = rfd::FileDialog::new()
+        .set_title("Choose a new folder for this copy");
+    crate::headless::ask(s, dialog, |d| d.select_folder(), move |s, dir| {
         match copy_to(s, &dir) {
-            Ok(()) => {
+            Ok(links) => {
                 s.tone = Tone::Good;
-                s.status = "Working in the new copy".into()
+                s.status = "Working in the new copy".into();
+                if links > 0 {
+                    s.status += &format!(" · {links} linked files were not copied");
+                }
             }
             Err(e) => {
                 s.tone = Tone::Bad;
                 s.status = e
             }
         }
-    }
+    });
 }
 
 /// Keep the exact post-edit targets so a selective reversal cannot overwrite newer work.
@@ -971,9 +1065,7 @@ pub(super) fn write_revision(
         style: &'a StylePack,
         applied: &'a [(Id, Node)],
     }
-    let path = file
-        .with_file_name(".atomic-history")
-        .join(format!("{}-{kind}.json", key()));
+    let path = crate::history::new_path(file, kind);
     let bytes = serde_json::to_vec(&Save {
         scene,
         style: pack,
@@ -1051,7 +1143,7 @@ pub(super) fn before_change(
     Ok(())
 }
 pub(super) fn read_revision(path: &Path) -> Result<Revision, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Cannot open version · {e}"))?;
+    let bytes = crate::encoding::read_limited(path, crate::encoding::MAX_SCENE_BYTES).map_err(|e| format!("Cannot open version · {e}"))?;
     let v: Revision = if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[') {
         let (scene, style) = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         Revision {
@@ -1090,6 +1182,7 @@ pub(super) fn restore(s: &mut State, path: &Path, only_targets: bool) -> Result<
     {
         return Err("Version changed on disk. Preview it again.".into());
     }
+    crate::history::check_page(&s.editor.file, path, &v.scene)?;
     let mut scene = if only_targets {
         if v.applied.is_empty() {
             return Err("This version has no scoped edits".into());
@@ -1127,7 +1220,7 @@ pub(super) fn restore(s: &mut State, path: &Path, only_targets: bool) -> Result<
     e.sequence = None;
     e.reset_navigation();
     let mut scene = scene;
-    scene.root = e.file.parent().map(Path::to_path_buf);
+    scene.root = crate::pages::project_root_for(&e.file);
     if only_targets {
         let old = std::mem::replace(&mut e.scene, scene);
         e.record(old);
@@ -1159,6 +1252,48 @@ pub(super) fn before_sync(e: &mut editor::Editor, pack: &StylePack) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_project_files_are_refused_before_they_are_read() {
+        let dir = std::env::temp_dir().join(format!("atomic-limits-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(dir.join("pages")).unwrap();
+        // Sparse files: large on paper, empty on disk.
+        let huge = |name: &str, max: u64| {
+            let path = dir.join(name);
+            fs::File::create(&path).unwrap().set_len(max + 1).unwrap();
+            path
+        };
+        let scene = crate::encoding::MAX_SCENE_BYTES;
+        let side = crate::encoding::MAX_SIDE_FILE_BYTES;
+        let project = huge("atomic.json", scene);
+        huge("pages/big.json", scene);
+        huge("board.json", side);
+        huge("flow.json", side);
+        let context = huge("context.json", 1024 * 1024);
+        let page = crate::pages::PageMeta {
+            id: "big".into(), name: "Big".into(), kind: crate::pages::PageKind::Canvas,
+            file: "pages/big.json".into(), group: None,
+        };
+        for (what, why) in [
+            ("project", Baseline::read(&project).err()),
+            ("page", crate::pages::read_page_scene(&dir, &page).err()),
+            ("board", crate::moodboard::load(&dir).err()),
+            ("flow", crate::journey::load_flow(&dir).err()),
+            ("slate", crate::slate::SlateContext::load(&context).err()),
+        ] {
+            let why = why.unwrap_or_default();
+            assert!(why.contains("larger than"), "{what}: {why}");
+        }
+
+        // A small picture file that unpacks to an enormous one.
+        let mut png = Vec::new();
+        image::DynamicImage::new_luma8(16_000, 5_000).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        fs::write(dir.join("back.png"), &png).unwrap();
+        fs::write(&context, r#"{"schemaVersion":1,"size":[640,360],"backdropFile":"back.png"}"#).unwrap();
+        let why = crate::slate::SlateContext::load(&context).err().unwrap_or_default();
+        assert!(why.contains("too large"), "{why}");
+        let _ = fs::remove_dir_all(dir);
+    }
     fn fresh(dir: &Path) -> State {
         let style = dir.join("style.json");
         let doc = if style.exists() {
@@ -1213,6 +1348,256 @@ mod tests {
         s.history(false);
         assert_eq!(s.editor.scene.nodes[id].x, x);
         assert!(s.status.contains("busy"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_a_copy_takes_the_whole_project() {
+        let root = std::env::temp_dir().join(format!("atomic-whole-copy-{}", key()));
+        let mut s = fresh(&root);
+        save(&mut s).unwrap();
+        for (rel, text) in [
+            ("flow.json", "{}"),
+            ("board.json", "{}"),
+            ("fonts/Own.ttf", "font"),
+            ("components/card.tsx", "card"),
+            (".atomic-captures/home.png", "capture"),
+            (".atomic-session/activity.json", "{}"),
+            ("node_modules/x.js", "x"),
+        ] {
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let picture = |shade: u8| {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::from_pixel(4, 4, image::Rgba([shade, 0, 0, 255]))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+            crate::image_asset::import_bytes(&root, png.get_ref()).unwrap().0
+        };
+        add_page(&mut s, "Deck", crate::pages::PageKind::Canvas).unwrap();
+        let id = s.editor.scene.order[0];
+        let (first, second) = (picture(1), picture(2));
+        s.editor.scene.nodes[id].fills = [&first, &second]
+            .map(|asset| crate::scene::FillLayer {
+                kind: crate::scene::FillKind::Image { asset: asset.clone() },
+                opacity: 1.,
+                blend: Default::default(),
+                visible: true,
+            })
+            .to_vec();
+        // Unsaved work goes into the copy and leaves the original alone.
+        let original = fs::read(root.join("pages/deck.json")).unwrap();
+        s.editor.scene.nodes[id].x = 321.;
+        s.editor.changed = true;
+        let old_id = s.editor.scene.project_id.clone();
+
+        // A folder inside the project must not copy itself, and nothing there is replaced.
+        let copy = root.join("copy");
+        fs::create_dir_all(copy.join("fonts")).unwrap();
+        fs::write(copy.join("fonts/Own.ttf"), "theirs").unwrap();
+        assert!(copy_to(&mut s, &copy).unwrap_err().contains("Own.ttf"));
+        assert!(!copy.join("atomic.json").exists());
+        fs::remove_file(copy.join("fonts/Own.ttf")).unwrap();
+        assert_eq!(copy_to(&mut s, &copy).unwrap(), 0);
+
+        for rel in ["atomic.json", "style.json", "pages.json", "pages/deck.json", "flow.json", "board.json",
+            "fonts/Own.ttf", "components/card.tsx", ".atomic-captures/home.png", &first, &second] {
+            assert!(copy.join(rel).is_file(), "{rel}");
+        }
+        for rel in [".atomic-session", "node_modules", "copy"] {
+            assert!(!copy.join(rel).exists(), "{rel}");
+        }
+        assert_eq!(fs::read(root.join("pages/deck.json")).unwrap(), original);
+        assert_eq!(s.editor.file, copy.join("pages/deck.json"));
+        assert_eq!(s.editor.scene.nodes[id].x, 321.);
+        assert_eq!(s.editor.page.pages.active, "deck");
+        assert_eq!(s.editor.versions.len(), 1, "history starts over");
+        let new_id = s.editor.scene.project_id.clone();
+        assert_ne!(new_id, old_id);
+        switch_page(&mut s, "main").unwrap();
+        assert_eq!(s.editor.scene.project_id, new_id);
+        assert_eq!(crate::pages::project_id_of(&root), Some(old_id));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restoring_an_extra_page_keeps_its_images() {
+        let root = std::env::temp_dir().join(format!("atomic-restore-images-{}", key()));
+        let mut s = fresh(&root);
+        save(&mut s).unwrap();
+        add_page(&mut s, "Deck", crate::pages::PageKind::Canvas).unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([9, 9, 9, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let (rel, ..) = crate::image_asset::import_bytes(&root, png.get_ref()).unwrap();
+        let id = s.editor.scene.order[0];
+        s.editor.scene.nodes[id].image = Some(rel.clone());
+        s.editor.changed = true;
+        save(&mut s).unwrap();
+        let version = s.editor.versions[0].clone();
+        restore(&mut s, &version, false).unwrap();
+        let from = s.editor.scene.root.clone().unwrap();
+        assert!(crate::image_asset::load_rgba(&from, &rel).is_ok(), "{}", from.display());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn versions_stay_with_their_page() {
+        use crate::pages::PageKind::Canvas;
+        let root = std::env::temp_dir().join(format!("atomic-page-versions-{}", key()));
+        let mut s = fresh(&root);
+        save(&mut s).unwrap();
+        let main_version = s.editor.versions[0].clone();
+        add_page(&mut s, "Deck", Canvas).unwrap();
+        refresh::list_history_now(&mut s);
+        assert!(s.editor.versions.is_empty(), "a new page has no versions");
+        let id = s.editor.scene.order[0];
+        let x = s.editor.scene.nodes[id].x;
+        save(&mut s).unwrap();
+        let deck_version = s.editor.versions[0].clone();
+        assert!(!root.join("pages/.atomic-history").exists());
+
+        // A conflict copy is still listed after leaving the page and coming back.
+        let theirs = fs::read_to_string(&s.editor.file).unwrap() + "\n";
+        fs::write(&s.editor.file, theirs).unwrap();
+        s.editor.scene.nodes[id].x = x + 9.;
+        s.editor.changed = true;
+        assert!(save(&mut s).is_err());
+        s.editor.changed = false;
+        switch_page(&mut s, "main").unwrap();
+        refresh::list_history_now(&mut s);
+        assert_eq!(s.editor.versions, [main_version.clone()]);
+        assert!(restore(&mut s, &deck_version, false).unwrap_err().contains("'Deck'"));
+        switch_page(&mut s, "deck").unwrap();
+        refresh::list_history_now(&mut s);
+        assert_eq!(s.editor.versions.len(), 2);
+        assert_eq!(crate::history::kind(&s.editor.versions[0]), Some("conflicting-copy"));
+        assert!(restore(&mut s, &main_version, false).unwrap_err().contains("'Canvas'"));
+        let copy = s.editor.versions[0].clone();
+        restore(&mut s, &copy, false).unwrap();
+        assert_eq!(s.editor.scene.nodes[id].x, x + 9.);
+
+        // Names and places from 0.1.1.
+        let old = root.join("pages/.atomic-history");
+        fs::create_dir_all(&old).unwrap();
+        let old_deck = old.join("1700000000000000-7-saved.json");
+        fs::rename(&deck_version, &old_deck).unwrap();
+        let old_main = root.join(".atomic-history/1700000000000001-7-saved.json");
+        fs::rename(&main_version, &old_main).unwrap();
+        s.editor.changed = false;
+        workspace::load(&mut s.editor);
+        assert_eq!(s.editor.versions.last(), Some(&old_deck));
+        assert!(!s.editor.versions.contains(&old_main));
+        assert!(restore(&mut s, &old_main, false).is_err());
+        restore(&mut s, &old_deck, false).unwrap();
+        assert_eq!(s.editor.scene.nodes[id].x, x);
+        s.editor.changed = false;
+        switch_page(&mut s, "main").unwrap();
+        refresh::list_history_now(&mut s);
+        assert_eq!(s.editor.versions, [old_main.clone()]);
+        restore(&mut s, &old_main, false).unwrap();
+        // Another extra page sees the old folder too, but can't take Deck's version from it.
+        s.editor.changed = false;
+        add_page(&mut s, "Other", Canvas).unwrap();
+        refresh::list_history_now(&mut s);
+        assert!(s.editor.versions.contains(&old_deck));
+        assert!(restore(&mut s, &old_deck, false).unwrap_err().contains("'Deck'"));
+        crate::pages::finish_remembering();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Switching never waits for the disk: which page is open and the version list follow.
+    #[test]
+    fn a_page_shows_before_its_history_is_listed() {
+        let root = std::env::temp_dir().join(format!("atomic-page-fast-{}", key()));
+        let mut s = fresh(&root);
+        save(&mut s).unwrap();
+        let version = s.editor.versions[0].clone();
+        add_page(&mut s, "Deck", crate::pages::PageKind::Canvas).unwrap();
+        crate::pages::finish_remembering();
+        assert_eq!(crate::pages::read_manifest(&root).unwrap().active, "deck");
+
+        // Another window holds the page list. The switch does not wait for it.
+        let held = crate::pages::hold_list(&root);
+        switch_page(&mut s, "main").unwrap();
+        assert_eq!(s.editor.page.pages.active, "main");
+        assert_eq!(crate::pages::read_manifest(&root).unwrap().active, "deck");
+        drop(held);
+        crate::pages::finish_remembering();
+        assert_eq!(crate::pages::read_manifest(&root).unwrap().active, "main");
+
+        // A version saved before the list arrives stays on top of it.
+        assert!(s.editor.versions.is_empty());
+        s.editor.changed = true;
+        save(&mut s).unwrap();
+        let newer = s.editor.versions[0].clone();
+        refresh::request(&mut s);
+        let apply = s.refresh.take_ready();
+        apply(&mut s);
+        assert_eq!(s.editor.versions, [newer, version]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn page_changes_keep_pages_from_other_windows_and_a_damaged_list() {
+        use crate::pages::PageKind::Canvas;
+        let root = std::env::temp_dir().join(format!("atomic-page-list-{}", key()));
+        let mut a = fresh(&root);
+        save(&mut a).unwrap();
+        let mut b = fresh(&root);
+        add_page(&mut a, "From A", Canvas).unwrap();
+        add_page(&mut b, "From B", Canvas).unwrap();
+        switch_page(&mut a, "main").unwrap();
+        let names = |s: &State| s.editor.page.pages.pages.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        crate::pages::finish_remembering();
+        assert_eq!(names(&a), ["Canvas", "From A", "From B"]);
+        assert_eq!(crate::pages::load_manifest(&root), a.editor.page.pages);
+
+        let list = root.join(crate::pages::MANIFEST_FILE);
+        fs::write(&list, b"<<<<<<< HEAD").unwrap();
+        assert!(add_page(&mut a, "Lost", Canvas).is_err());
+        assert!(switch_page(&mut a, "from-a").is_err());
+        assert!(load_pages(&mut a.editor).is_err());
+        assert_eq!(names(&a).len(), 3, "the open window still knows its pages");
+        assert_eq!(fs::read(&list).unwrap(), b"<<<<<<< HEAD");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn switching_pages_keeps_style_changes_made_outside_the_window() {
+        let root = std::env::temp_dir().join(format!("atomic-page-style-{}", key()));
+        let mut s = fresh(&root);
+        save(&mut s).unwrap();
+        add_page(&mut s, "Deck", crate::pages::PageKind::Deck).unwrap();
+        let style = root.join("style.json");
+        let write = |accent: &str| {
+            let mut pack = Document::open(&style).unwrap().pack;
+            pack.palette.accent = accent.into();
+            Document::new(&style, pack).save().unwrap();
+        };
+        let edit_and_save = |s: &mut State| {
+            let id = s.editor.scene.order[0];
+            s.editor.scene.nodes[id].x += 10.;
+            s.editor.changed = true;
+            save(s).unwrap();
+        };
+        // Another page, then the same page again: both take the style that is on disk.
+        for (page, accent) in [("main", "#112233"), ("main", "#445566"), ("deck", "#778899")] {
+            write(accent);
+            switch_page(&mut s, page).unwrap();
+            assert_eq!(s.pack().palette.accent, accent);
+            assert!(!s.dirty());
+            edit_and_save(&mut s);
+            assert_eq!(Document::open(&style).unwrap().pack.palette.accent, accent);
+        }
+        // A style that can't be read stops the switch and stays as it is.
+        fs::write(&style, b"{bad").unwrap();
+        assert!(switch_page(&mut s, "main").is_err());
+        assert!(s.editor.file.ends_with("pages/deck.json"));
+        assert_eq!(fs::read(&style).unwrap(), b"{bad");
         fs::remove_dir_all(root).unwrap();
     }
 

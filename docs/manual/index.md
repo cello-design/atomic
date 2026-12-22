@@ -1,6 +1,6 @@
 # Atomic manual
 
-These guides cover Atomic on its own for macOS and Windows: drawing, layout, components, design systems, review checks, motion, and export. Each guide starts from a concrete task. In a source checkout, open this index from the Keymap (`⌘/` or `Ctrl+/`) and choose Manual.
+These guides cover Atomic on its own for macOS, Windows and Linux (testing): drawing, layout, components, design systems, review checks, motion, and export. Each guide starts from a concrete task. In a source checkout, open this index from the Keymap (`⌘/` or `Ctrl+/`) and choose Manual.
 
 Nothing here requires an AI agent or another app. If you are connecting an agent through `atomic --mcp`, start with the [MCP reference](../agent/mcp-reference.md) instead.
 

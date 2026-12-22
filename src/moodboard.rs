@@ -235,22 +235,113 @@ impl BoardRect {
 
 pub fn load(root: &Path) -> Result<Board, String> {
     let path = root.join(FILE);
-    let text = match fs::read_to_string(&path) {
+    let text = match crate::encoding::read_limited(&path, crate::encoding::MAX_SIDE_FILE_BYTES) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Board::default()),
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(format!("board.json: {e}")),
     };
-    let mut board: Board = serde_json::from_str(&text).map_err(|e| format!("board.json: {e}"))?;
+    let mut board: Board = serde_json::from_slice(&text).map_err(|e| format!("board.json: {e}"))?;
     board.sanitize();
     Ok(board)
 }
 
+/// Writes `board.json`. A damaged file is copied to `.atomic-history/damaged/` first, and stays
+/// as it is when that copy can't be made.
 pub fn save(root: &Path, board: &Board) -> Result<(), String> {
+    if load(root).is_err() {
+        fs::read(root.join(FILE))
+            .and_then(|bytes| crate::reconcile::keep_copy(root, "damaged", "board.json", &bytes))
+            .map_err(|e| format!("Board not saved. Could not keep a copy of the damaged board.json: {e}"))?;
+    }
     let mut b = board.clone();
     b.version = b.version.max(1);
     b.sanitize();
     let text = serde_json::to_string_pretty(&b).map_err(|e| e.to_string())?;
     atomic_write(&root.join(FILE), (text + "\n").as_bytes()).map_err(|e| e.to_string())
+}
+
+/// What [`save_over`] wrote.
+pub struct Saved {
+    pub board: Board,
+    /// The board someone else saved since `base` was read. Its changes are in `board` too.
+    pub theirs: Option<Board>,
+    /// Both sides changed the same item, so all of `theirs` was kept as a copy.
+    pub clash: bool,
+}
+
+/// Saves `mine`, which started from `base`, without losing what others saved in between. Where
+/// both changed an item mine stays, except the pictures in `placed`, which nobody moved by hand.
+pub fn save_over(root: &Path, base: &Board, mine: &Board, placed: &[String]) -> Result<Saved, String> {
+    let mut mine = mine.clone();
+    let theirs = if root.join(FILE).exists() { load(root).ok().filter(|t| t != base) } else { None };
+    let mut clash = false;
+    if let Some(theirs) = &theirs {
+        for file in placed {
+            if let Some(r) = theirs.placements.get(file)
+                && base.placements.get(file) != Some(r)
+            {
+                mine.placements.insert(file.clone(), *r);
+            }
+        }
+        (mine, clash) = merge(base, &mine, theirs);
+        if clash {
+            fs::read(root.join(FILE))
+                .and_then(|bytes| crate::reconcile::keep_copy(root, "conflicts", "board.json", &bytes))
+                .map_err(|e| format!("Board not saved. Could not keep a copy of the other version: {e}"))?;
+        }
+    }
+    mine.version = mine.version.max(1);
+    mine.sanitize();
+    save(root, &mine)?;
+    Ok(Saved { board: mine, theirs, clash })
+}
+
+/// `theirs` and `mine` both started from `base`. True when something in `theirs` had to give way.
+pub fn merge(base: &Board, mine: &Board, theirs: &Board) -> (Board, bool) {
+    use crate::reconcile::merge_items;
+    let mut mine = mine.clone();
+    mine.sanitize();
+    let rects = |b: &Board| b.placements.iter().map(|(file, r)| (file.clone(), *r)).collect::<Vec<_>>();
+    let (placements, a) = merge_items(&rects(base), &rects(&mine), &rects(theirs), |p| &p.0);
+    let (stickies, b) = merge_items(&base.stickies, &mine.stickies, &theirs.stickies, |s| &s.id);
+    let (sections, c) = merge_items(&base.sections, &mine.sections, &theirs.sections, |s| &s.id);
+    let (connectors, d) = merge_items(&base.connectors, &mine.connectors, &theirs.connectors, |s| &s.id);
+    let (strokes, e) = merge_items(&base.strokes, &mine.strokes, &theirs.strokes, |s| &s.id);
+    let mut out = Board {
+        version: mine.version.max(theirs.version),
+        placements: placements.into_iter().collect(),
+        stickies,
+        sections,
+        connectors,
+        strokes,
+    };
+    // An arrow I drew keeps both its ends, even when the other side removed one.
+    let ends: Vec<String> = out
+        .connectors
+        .iter()
+        .filter(|c| mine.connectors.contains(c))
+        .flat_map(|c| [c.from_id.clone(), c.to_id.clone()])
+        .collect();
+    let mut restored = false;
+    for id in ends {
+        if out.kind(&id).is_some() {
+            continue;
+        }
+        if let Some(r) = mine.placements.get(&id) {
+            out.placements.insert(id, *r);
+        } else if let Some(s) = mine.stickies.iter().find(|s| s.id == id) {
+            out.stickies.push(s.clone());
+        } else if let Some(s) = mine.sections.iter().find(|s| s.id == id) {
+            out.sections.push(s.clone());
+        }
+        restored = true;
+    }
+    // Their arrow to something I removed, or items past the board's limit, can't stay.
+    let count = |b: &Board| b.stickies.len() + b.sections.len() + b.connectors.len() + b.strokes.len();
+    let all = count(&out);
+    out.sanitize();
+    let clash = a || b || c || d || e || restored || count(&out) < all;
+    (out, clash)
 }
 
 impl Board {
@@ -698,6 +789,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn file(n: u8) -> String {
         format!("{}.png", format!("{n:02x}").repeat(32))
@@ -707,6 +799,110 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("atomic-board-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn saving_keeps_what_others_changed() {
+        let root = temp();
+        let copies = || fs::read_dir(root.join(".atomic-history/conflicts")).map_or(0, |d| d.count());
+        let mut base = Board::default();
+        let ids: Vec<String> = (0..4).map(|i| base.add_sticky(i as f32 * 300., 0., STICKY_COLORS[0])).collect();
+        base.placements.insert(file(1), BoardRect::new(0., 600., 320., 240.));
+        save(&root, &base).unwrap();
+        let base = load(&root).unwrap();
+
+        // Both sides add, change and remove different items.
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.set_text(&ids[0], "mine");
+        mine.remove(&ids[1]);
+        let my_section = mine.add_section(0., 900., 400., 300.);
+        theirs.set_text(&ids[2], "theirs");
+        let stroke = theirs.add_stroke(&[[0., 0.], [50., 50.]], STROKE_COLORS[0], 4., 1.).unwrap();
+        let arrow = theirs.connect(&ids[2], &ids[3]).unwrap();
+        theirs.shift(&[file(1)], 40., 0.);
+        save(&root, &theirs).unwrap();
+        let saved = save_over(&root, &base, &mine, &[]).unwrap();
+        assert!(!saved.clash && saved.theirs == Some(theirs));
+        let disk = load(&root).unwrap();
+        assert_eq!(disk, saved.board);
+        assert_eq!((disk.text(&ids[0]), disk.text(&ids[2])), (Some("mine"), Some("theirs")));
+        assert!(disk.kind(&ids[1]).is_none() && disk.kind(&my_section).is_some() && disk.kind(&stroke).is_some());
+        assert!(disk.connectors.iter().any(|c| c.id == arrow));
+        assert_eq!(disk.placements[&file(1)].x, 40.);
+        assert_eq!(copies(), 0);
+
+        // The same item: mine stays, and all of theirs is kept as a copy.
+        let base = disk;
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.set_text(&ids[0], "mine again");
+        theirs.set_text(&ids[0], "theirs again");
+        save(&root, &theirs).unwrap();
+        let bytes = fs::read(root.join(FILE)).unwrap();
+        assert!(save_over(&root, &base, &mine, &[]).unwrap().clash);
+        assert_eq!(load(&root).unwrap().text(&ids[0]), Some("mine again"));
+        let kept = fs::read_dir(root.join(".atomic-history/conflicts")).unwrap().flatten().next().unwrap();
+        assert_eq!(fs::read(kept.path()).unwrap(), bytes);
+
+        // Arrows: mine brings its end back, theirs to something I removed is only in the copy.
+        let base = load(&root).unwrap();
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        let my_arrow = mine.connect(&ids[0], &ids[3]).unwrap();
+        mine.remove(&my_section);
+        theirs.remove(&ids[3]);
+        let their_arrow = theirs.connect(&ids[0], &my_section).unwrap();
+        let (merged, clash) = merge(&base, &mine, &theirs);
+        assert!(clash && merged.kind(&ids[3]).is_some());
+        assert!(merged.connectors.iter().any(|c| c.id == my_arrow));
+        assert!(!merged.connectors.iter().any(|c| c.id == their_arrow));
+
+        // A picture placed by the app gives way to where someone put it.
+        let base = load(&root).unwrap();
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.placements.insert(file(2), BoardRect::new(0., 0., 320., 240.));
+        theirs.placements.insert(file(2), BoardRect::new(700., 0., 320., 240.));
+        save(&root, &theirs).unwrap();
+        let saved = save_over(&root, &base, &mine, &[file(2)]).unwrap();
+        assert!(!saved.clash && saved.board.placements[&file(2)].x == 700.);
+
+        // A copy that can't be made stops the save.
+        let base = load(&root).unwrap();
+        let (mut mine, mut theirs) = (base.clone(), base.clone());
+        mine.set_text(&ids[0], "a");
+        theirs.set_text(&ids[0], "b");
+        save(&root, &theirs).unwrap();
+        fs::remove_dir_all(root.join(".atomic-history/conflicts")).unwrap();
+        fs::write(root.join(".atomic-history/conflicts"), b"in the way").unwrap();
+        assert!(save_over(&root, &base, &mine, &[]).is_err());
+        assert_eq!(load(&root).unwrap(), theirs);
+
+        // A board that is gone is written again in full.
+        fs::remove_file(root.join(FILE)).unwrap();
+        assert_eq!(save_over(&root, &base, &mine, &[]).unwrap().board, mine);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saving_over_a_damaged_board_keeps_its_exact_bytes() {
+        let root = temp();
+        // Not UTF-8, so only a byte copy can keep it.
+        let broken = b"{\"stickies\": [\xff cut off";
+        fs::write(root.join(FILE), broken).unwrap();
+        save(&root, &Board::default()).unwrap();
+        assert_eq!(load(&root).unwrap(), Board { version: 1, ..Default::default() });
+        let kept: Vec<_> = fs::read_dir(root.join(".atomic-history/damaged")).unwrap().flatten().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(kept[0].path()).unwrap(), broken);
+        // A healthy board is not copied again.
+        save(&root, &Board::default()).unwrap();
+        assert_eq!(fs::read_dir(root.join(".atomic-history/damaged")).unwrap().count(), 1);
+
+        // No copy, no overwrite.
+        fs::write(root.join(FILE), broken).unwrap();
+        fs::remove_dir_all(root.join(".atomic-history")).unwrap();
+        fs::write(root.join(".atomic-history"), b"in the way").unwrap();
+        assert!(save(&root, &Board::default()).unwrap_err().contains("not saved"));
+        assert_eq!(fs::read(root.join(FILE)).unwrap(), broken);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

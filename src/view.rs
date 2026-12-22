@@ -38,7 +38,6 @@ mod comments;
 mod flows;
 mod home;
 pub(crate) mod project;
-mod publish;
 mod sequence;
 pub mod agent;
 pub mod peer;
@@ -60,9 +59,18 @@ pub struct State {
     pub snappy: bool,
     pub status: String,
     pub tone: Tone,
+    /// An image the person's own hook is making for a layer in this tab.
+    image_take: Option<editor::ImageTake>,
+    /// Sends a note when a newer Vault copy of this project has arrived.
+    vault_pull: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl State {
+    /// The tab a file window was opened for.
+    pub(crate) fn dialog_tab(&self) -> u64 {
+        self.tab_id
+    }
+
     pub fn new(doc: Document, saved_on_disk: bool) -> State {
         let saved = saved_on_disk.then(|| doc.pack.clone());
         let status = if saved_on_disk {
@@ -83,6 +91,8 @@ impl State {
             snappy: false,
             status,
             tone: Tone::Quiet,
+            image_take: None,
+            vault_pull: None,
         }
     }
 
@@ -1654,6 +1664,10 @@ fn canvas_board(s: &State, cx: &mut Cx<State>) -> El {
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let start = s.shell.prefs.telemetry_enabled.then(std::time::Instant::now);
+    // GNOME leaves the window buttons to the app. By default they follow the desktop's light or
+    // dark setting, which can leave them black on Atomic's dark bar.
+    #[cfg(target_os = "linux")]
+    cx.caption_color(c(INK));
     let tree = if !s.shell.no_tabs && s.editor.file.as_os_str().is_empty() {
         system(s, cx)
     } else {
@@ -1662,7 +1676,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(start) = start {
         crate::diagnostics::view(start, s.shell.home.open);
     }
-    tree
+    if crate::headless::dialog_open() { tree.child(dialog_scrim()) } else { tree }
+}
+/// Holds the project still while a file window from another program is open.
+fn dialog_scrim() -> El {
+    let hint = if crate::headless::closing() {
+        "Answer the question window, or press Esc to go back"
+    } else {
+        "Choose in the file window, or press Esc to go back"
+    };
+    el().key("dialog-scrim").role("status").label(hint)
+        .absolute(0., 0.).w_full().h_full().center().hit()
+        .fill(Color::BLACK.alpha(0.45))
+        .on_press(|_: &mut State| {})
+        .on_secondary_press(|_: &mut State, _, _| {})
+        .on_wheel(|_: &mut State, _, _| true)
+        .on_magnify(|_: &mut State, _, _| true)
+        .child(row().h(40.).px(16.).center_y().radius(10.).fill(c(RAISED)).border(1., c(EDGE))
+            .child(label(hint, 13., 520., INK)))
 }
 fn system(s:&State,cx:&mut Cx<State>)->El{
     let insets = cx.chrome_insets();

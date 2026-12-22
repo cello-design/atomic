@@ -861,28 +861,87 @@ pub struct Relief {
     pub bytes: Arc<[u8]>,
     pixels: Pixels,
 }
-thread_local! {static MAPS:RefCell<std::collections::HashMap<u64,Relief>>=RefCell::new(std::collections::HashMap::new());}
-pub fn relief(n: &Node) -> Relief {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    n.d.hash(&mut hasher);
-    let key = hasher.finish();
-    MAPS.with(|bank| {
-        let mut cache = bank.borrow_mut();
-        if let Some(hit) = cache.get(&key) {
-            return hit.clone();
-        }
-        let bytes: Arc<[u8]> = bake(n).into();
+/// Relief maps kept for shapes used lately, 256 KB each, so 128 MB at most.
+const MAPS_KEPT: usize = 512;
+#[derive(Default)]
+struct Maps {
+    kept: std::collections::HashMap<u64, (Relief, u64)>,
+    clock: u64,
+}
+impl Maps {
+    fn get(&mut self, key: u64) -> Option<Relief> {
+        self.clock += 1;
+        let (map, used) = self.kept.get_mut(&key)?;
+        *used = self.clock;
+        Some(map.clone())
+    }
+    fn insert(&mut self, key: u64, bytes: Vec<u8>) -> Relief {
+        let bytes: Arc<[u8]> = bytes.into();
         let map = Relief {
             pixels: Pixels::from_shared(SIDE as u32, SIDE as u32, bytes.clone()),
             bytes,
         };
-        if cache.len() >= 128 {
-            cache.clear();
+        if self.kept.len() >= MAPS_KEPT
+            && let Some(oldest) = self.kept.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k)
+        {
+            self.kept.remove(&oldest);
         }
-        cache.insert(key, map.clone());
+        self.clock += 1;
+        self.kept.insert(key, (map.clone(), self.clock));
         map
-    })
+    }
+}
+thread_local! {static MAPS:RefCell<Maps>=RefCell::default();}
+fn relief_key(d: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    d.hash(&mut hasher);
+    hasher.finish()
+}
+pub fn relief(n: &Node) -> Relief {
+    let key = relief_key(&n.d);
+    if let Some(hit) = MAPS.with(|maps| maps.borrow_mut().get(key)) {
+        return hit;
+    }
+    let bytes = bake(&n.d);
+    MAPS.with(|maps| maps.borrow_mut().insert(key, bytes))
+}
+/// Bakes the relief maps `nodes` still need on several threads. A page of shaded shapes would
+/// otherwise bake them one after another while the window waits.
+pub fn prepare<'a>(nodes: impl Iterator<Item = &'a Node>) {
+    let mut seen = std::collections::HashSet::new();
+    let missing: Vec<(u64, &str)> = MAPS.with(|maps| {
+        let mut maps = maps.borrow_mut();
+        nodes
+            .filter(|n| n.shaded())
+            .map(|n| (relief_key(&n.d), n.d.as_str()))
+            .filter(|(key, _)| seen.insert(*key) && maps.get(*key).is_none())
+            .take(MAPS_KEPT)
+            .collect()
+    });
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(missing.len());
+    if threads < 2 {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let baked: Vec<(u64, Vec<u8>)> = std::thread::scope(|scope| {
+        let work = || {
+            let mut out = Vec::new();
+            while let Some(&(key, d)) = missing.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                out.push((key, bake(d)));
+            }
+            out
+        };
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        // A shape that fails here is baked again, alone, when it is painted.
+        workers.into_iter().filter_map(|w| w.join().ok()).flatten().collect()
+    });
+    MAPS.with(|maps| {
+        let mut maps = maps.borrow_mut();
+        for (key, bytes) in baked {
+            maps.insert(key, bytes);
+        }
+    });
 }
 pub fn paint(el: rune::El, n: &Node, p: &StylePack) -> rune::El {
     if !n.shaded() {
@@ -922,27 +981,37 @@ fn blur(data: &mut [f32], tmp: &mut [f32], radius: usize) {
                 tmp[j + x] = sum * norm;
             }
         }
-        for x in 0..DIM {
-            let mut sum = (0..radius).map(|y| tmp[x + y * DIM]).sum::<f32>();
-            for y in 0..DIM {
-                if y + radius < DIM {
-                    sum += tmp[x + (y + radius) * DIM]
+        // Down the columns a row at a time, so memory is read in order.
+        let mut sums = [0.0_f32; DIM];
+        for row in tmp.chunks_exact(DIM).take(radius) {
+            for (sum, v) in sums.iter_mut().zip(row) {
+                *sum += v;
+            }
+        }
+        for (y, out) in data.chunks_exact_mut(DIM).enumerate() {
+            if y + radius < DIM {
+                for (sum, v) in sums.iter_mut().zip(&tmp[(y + radius) * DIM..]) {
+                    *sum += v;
                 }
-                if y > radius {
-                    sum -= tmp[x + (y - radius - 1) * DIM]
+            }
+            if y > radius {
+                for (sum, v) in sums.iter_mut().zip(&tmp[(y - radius - 1) * DIM..]) {
+                    *sum -= v;
                 }
-                data[x + y * DIM] = sum * norm;
+            }
+            for (o, sum) in out.iter_mut().zip(&sums) {
+                *o = sum * norm;
             }
         }
     }
 }
-fn bake(n: &Node) -> Vec<u8> {
+fn bake(d: &str) -> Vec<u8> {
     use vello_cpu::{
         Pixmap, RenderContext, Resources,
         peniko::{Color, ImageAlphaType},
     };
     let mut ctx = RenderContext::new(DIM as u16, DIM as u16);
-    let curve = kurbo::BezPath::from_svg(&n.d).unwrap_or_default();
+    let curve = kurbo::BezPath::from_svg(d).unwrap_or_default();
     let b = curve.bounding_box();
     let sx = SIDE as f64 / b.width().max(0.00001);
     let sy = SIDE as f64 / b.height().max(0.00001);
@@ -993,6 +1062,80 @@ fn bake(n: &Node) -> Vec<u8> {
 #[cfg(test)]
 mod palette_checks {
     use super::*;
+
+    fn shape(i: usize) -> Node {
+        let mut n = Node::new("Shape", 0., 0.);
+        n.d = format!("M0 0H{}V40L{} 60Z", 50 + i, 10 + i % 30);
+        n.set_finish(Finish::GrainGradient);
+        n
+    }
+    fn bytes_ptr(n: &Node) -> *const u8 {
+        relief(n).bytes.as_ptr()
+    }
+
+    /// A page with more shaded shapes than the old limit of 128 bakes each one once.
+    #[test]
+    fn a_page_of_shaded_shapes_keeps_its_relief_maps() {
+        let page: Vec<Node> = (0..200).map(shape).collect();
+        prepare(page.iter());
+        let first: Vec<_> = page.iter().map(bytes_ptr).collect();
+        prepare(page.iter());
+        assert_eq!(first, page.iter().map(bytes_ptr).collect::<Vec<_>>());
+        for n in page.iter().step_by(50) {
+            assert_eq!(relief(n).bytes[..], bake(&n.d)[..]);
+        }
+    }
+
+    #[test]
+    fn relief_maps_stay_bounded_and_drop_the_oldest() {
+        MAPS.with(|maps| {
+            let mut maps = maps.borrow_mut();
+            for key in 0..MAPS_KEPT as u64 {
+                maps.insert(key, vec![0; SIDE * SIDE * 4]);
+            }
+            assert!(maps.get(0).is_some());
+            maps.insert(u64::MAX, vec![0; SIDE * SIDE * 4]);
+            assert_eq!(maps.kept.len(), MAPS_KEPT);
+            assert!(maps.get(0).is_some() && maps.get(1).is_none());
+        });
+    }
+
+    /// The faster blur gives the same bits as going down one column at a time.
+    #[test]
+    fn blur_matches_the_column_by_column_result() {
+        let mut seq = 7u32;
+        let start: Vec<f32> = (0..DIM * DIM)
+            .map(|_| {
+                seq = seq.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seq >> 24) as f32 / 255.
+            })
+            .collect();
+        for radius in [3, 11, 25] {
+            let (mut fast, mut tmp) = (start.clone(), vec![0.; DIM * DIM]);
+            blur(&mut fast, &mut tmp, radius);
+            let (norm, mut slow, mut mid) = (1.0 / (2 * radius + 1) as f32, start.clone(), vec![0.; DIM * DIM]);
+            let pass = |from: &[f32], to: &mut [f32], step: usize, line: usize| {
+                for i in 0..DIM {
+                    let at = |k: usize| i * line + k * step;
+                    let mut sum = (0..radius).map(|k| from[at(k)]).sum::<f32>();
+                    for k in 0..DIM {
+                        if k + radius < DIM {
+                            sum += from[at(k + radius)];
+                        }
+                        if k > radius {
+                            sum -= from[at(k - radius - 1)];
+                        }
+                        to[at(k)] = sum * norm;
+                    }
+                }
+            };
+            for _ in 0..3 {
+                pass(&slow, &mut mid, 1, DIM);
+                pass(&mid, &mut slow, DIM, 1);
+            }
+            assert!(fast.iter().zip(&slow).all(|(a, b)| a.to_bits() == b.to_bits()), "radius {radius}");
+        }
+    }
     #[test]
     fn live_texture_uses_the_export_texels_and_tracks_mode_changes() {
         let day = crate::brand::style().unwrap();

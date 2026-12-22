@@ -1954,6 +1954,11 @@ impl Scene {
             if let Some(g) = &n.gradient {
                 g.validate()?;
             }
+            for fill in &n.fills {
+                if let FillKind::Gradient { ramp } = &fill.kind {
+                    ramp.validate()?;
+                }
+            }
             if n.material.is_some() && !n.finish.flat() {
                 return Err("Choose one material for the layer".into());
             }

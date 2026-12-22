@@ -347,13 +347,25 @@ pub(crate) fn stamp_agent_provenance(
     }
 }
 
+pub(crate) const BUSY: &str = "Another Atomic process is updating branches. Retry shortly.";
+
+/// Held from reading a branch to writing it, so nobody's edit in between is lost. Take the save
+/// lock first when both are needed.
+pub(crate) fn lock(root: &Path) -> Result<SaveLock, String> {
+    let dir = root.join(BRANCHES_DIR);
+    crate::encoding::reject_symlink_chain(root, &dir)?;
+    SaveLock::acquire(&dir, BUSY)
+}
+
+#[cfg(test)]
 pub(crate) fn save_branch(root: &Path, branch: &BranchFile) -> Result<PathBuf, String> {
+    save_branch_locked(root, branch, &lock(root)?)
+}
+
+/// For callers that took the lock before they read the branch.
+pub(crate) fn save_branch_locked(root: &Path, branch: &BranchFile, _lock: &SaveLock) -> Result<PathBuf, String> {
     let path = branch_path(root, &branch.id)?;
-    crate::encoding::reject_symlink_chain(root,&path)?;
-    let _lock = SaveLock::acquire(
-        &root.join(BRANCHES_DIR),
-        "Another Atomic process is updating branches. Retry shortly.",
-    )?;
+    crate::encoding::reject_symlink_chain(root, &path)?;
     write_locked_branch(&path, branch)?;
     Ok(path)
 }
@@ -368,6 +380,15 @@ pub(crate) fn load_branch(root: &Path, id: &str) -> Result<BranchFile, String> {
     read_review(root, id).map(|(branch, _)| branch)
 }
 
+/// The branch `id` if it exists. A damaged one is an error, so it is never taken for a new branch
+/// and written over.
+pub(crate) fn load_existing(root: &Path, id: &str) -> Result<Option<BranchFile>, String> {
+    if fs::symlink_metadata(branch_path(root, id)?).is_err() {
+        return Ok(None);
+    }
+    load_branch(root, id).map(Some)
+}
+
 pub(crate) fn read_review(root: &Path, id: &str) -> Result<(BranchFile, [u8; 32]), String> {
     use sha2::{Digest, Sha256};
     let path = branch_path(root, id)?;
@@ -379,6 +400,8 @@ pub(crate) fn read_review(root: &Path, id: &str) -> Result<(BranchFile, [u8; 32]
     let mut bf: BranchFile =
         serde_json::from_slice(&raw).map_err(|e| format!("Invalid branch JSON: {e}"))?;
     bf.scene.root = Some(root.to_path_buf());
+    bf.scene.repair_frame_links();
+    bf.scene.validate().map_err(|e| format!("Branch '{id}' is damaged: {e}"))?;
     Ok((bf, Sha256::digest(&raw).into()))
 }
 

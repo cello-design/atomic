@@ -1,4 +1,4 @@
-//! Local Visual & UI Sourcing Engine & Tabor Mobile Capture Feeder/Snapshot bridge.
+//! Local Visual & UI Sourcing Engine.
 //!
 //! Strict security & offline-first guarantees:
 //! - Never runs on canvas render, open, or save — every network call is an explicit user or MCP action.
@@ -11,10 +11,9 @@
 use crate::pack::atomic_write;
 use crate::references::{self, Reference};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 const MAX_FETCH_BYTES: usize = 16 * 1024 * 1024;
 const TASTE_BANK_REFS_DIR: &str = ".atomic-taste-bank/references";
@@ -28,8 +27,7 @@ const VALID_USE_BASES: [&str; 6] = [
     "own-footage",
 ];
 
-pub const ALL_ADAPTERS: [(&str, &str); 7] = [
-    ("tabor-feeder", "Tabor Inbox"),
+pub const ALL_ADAPTERS: [(&str, &str); 6] = [
     ("taste-bank", "Taste Bank"),
     ("inspicado", "Inspicado"),
     ("arena", "Are.na"),
@@ -59,8 +57,6 @@ pub struct SourceMapProvenance {
     pub attribution_note: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub adapter: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tabor_inbox_id: Option<String>,
 }
 
 /// Input metadata passed into `build_reference` / `store_sourced_bytes`.
@@ -87,8 +83,6 @@ pub struct SourceMapMeta {
     pub license: String,
     #[serde(default)]
     pub adapter: String,
-    #[serde(default)]
-    pub tabor_inbox_id: Option<String>,
 }
 
 /// Candidate item returned by `search_*` adapters before the user or agent imports it.
@@ -166,6 +160,11 @@ pub fn load_sourcing_prefs(root: &Path) -> SourcingPrefs {
     fs::read(&p)
         .ok()
         .and_then(|b| serde_json::from_slice::<SourcingPrefs>(&b).ok())
+        .map(|mut prefs| {
+            // Drop sources that no longer exist, so they can't hide the ones that do.
+            prefs.enabled_adapters.retain(|a| ALL_ADAPTERS.iter().any(|(id, _)| id == a));
+            prefs
+        })
         .filter(|prefs| !prefs.enabled_adapters.is_empty())
         .unwrap_or_default()
 }
@@ -175,16 +174,6 @@ pub fn save_sourcing_prefs(root: &Path, prefs: &SourcingPrefs) -> Result<PathBuf
     let bytes = serde_json::to_vec_pretty(prefs).map_err(|e| e.to_string())?;
     atomic_write(&p, &bytes).map_err(|e| format!("Save sourcing prefs failed: {e}"))?;
     Ok(p)
-}
-
-#[derive(Clone, Debug)]
-pub struct TaborEndpoint {
-    pub base_url: String,
-    pub token: Option<String>,
-}
-
-fn curl_bin() -> &'static str {
-    if cfg!(windows) { "curl.exe" } else { "curl" }
 }
 
 /// Real RFC-3339 UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) with zero external date crates.
@@ -243,21 +232,6 @@ pub(crate) fn validate_https_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn curl_cfg_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' | '\n' | '\0' => {}
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn sanitize_bearer(bearer: Option<&str>) -> Result<Option<&str>, String> {
     let Some(tok) = bearer.map(str::trim).filter(|t| !t.is_empty()) else {
         return Ok(None);
@@ -266,38 +240,6 @@ fn sanitize_bearer(bearer: Option<&str>) -> Result<Option<&str>, String> {
         return Err("Authorization bearer token contains invalid control characters".into());
     }
     Ok(Some(tok))
-}
-
-struct TempPayloadFile(PathBuf);
-
-impl TempPayloadFile {
-    fn create(bytes: &[u8]) -> Result<Self, String> {
-        let path = std::env::temp_dir().join(format!(
-            "atomic-curl-body-{}-{}.json",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&path)
-            .map_err(|e| format!("Failed staging request body: {e}"))?;
-        use std::io::Write as _;
-        file.write_all(bytes)
-            .map_err(|e| format!("Failed writing request body: {e}"))?;
-        Ok(Self(path))
-    }
-}
-
-impl Drop for TempPayloadFile {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 fn url_encode_query(s: &str) -> String {
@@ -314,164 +256,33 @@ fn url_encode_query(s: &str) -> String {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// When set, `curl_get_bytes` records `(url, bearer)` here and never touches the network.
+    static RECORDED_GETS: std::cell::RefCell<Option<Vec<(String, Option<String>)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn curl_get_bytes(url: &str, bearer: Option<&str>, accept: &str) -> Result<Vec<u8>, String> {
-    let url = validate_https_url(url)?;
-    let token = sanitize_bearer(bearer)?;
-    let mut cmd = Command::new(curl_bin());
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--max-redirs",
-        "3",
-        "--max-time",
-        "15",
-        "--max-filesize",
-        &MAX_FETCH_BYTES.to_string(),
-        "-H",
-        "User-Agent: AtomicDesignStudio/0.1 (+https://atomic.local)",
-        "-H",
-        &format!("Accept: {accept}"),
-    ]);
-    let out = if let Some(tok) = token {
-        // Pass Authorization header via stdin (--config -) so the bearer token never appears in argv.
-        let cfg = format!("header = {}\n", curl_cfg_quote(&format!("Authorization: Bearer {tok}")));
-        cmd.args(["--config", "-", &url]);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to invoke curl: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin
-                .write_all(cfg.as_bytes())
-                .map_err(|e| format!("Failed passing curl config: {e}"))?;
-        }
-        child
-            .wait_with_output()
-            .map_err(|e| format!("Failed waiting for curl: {e}"))?
-    } else {
-        cmd.arg(&url);
-        cmd.stdin(Stdio::null());
-        cmd.output()
-            .map_err(|e| format!("Failed to invoke curl: {e}"))?
-    };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
-            format!("Request failed ({})", out.status)
-        } else {
-            format!("Request failed: {msg}")
-        });
-    }
-    if out.stdout.len() > MAX_FETCH_BYTES {
-        return Err("Downloaded asset exceeds 16 MB limit".into());
-    }
-    Ok(out.stdout)
+    get_bytes(url, bearer, accept, false)
 }
 
-fn curl_post_json(url: &str, bearer: Option<&str>, body: &Value) -> Result<Value, String> {
+/// `own_server`: the person set this server up, so it may be on their own network.
+fn get_bytes(url: &str, bearer: Option<&str>, accept: &str, own_server: bool) -> Result<Vec<u8>, String> {
     let url = validate_https_url(url)?;
-    let token = sanitize_bearer(bearer)?;
-    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-    let body_file = TempPayloadFile::create(&payload)?;
-    let mut cfg = format!(
-        "url = {}\ndata-binary = {}\n",
-        curl_cfg_quote(&url),
-        curl_cfg_quote(&format!("@{}", body_file.0.display()))
-    );
-    if let Some(tok) = token {
-        cfg.push_str(&format!(
-            "header = {}\n",
-            curl_cfg_quote(&format!("Authorization: Bearer {tok}"))
-        ));
+    #[cfg(test)]
+    if RECORDED_GETS.with_borrow_mut(|log| {
+        log.as_mut().map(|l| l.push((url.clone(), bearer.map(str::to_owned)))).is_some()
+    }) {
+        return Err("recorded, not sent".into());
     }
-    let mut cmd = Command::new(curl_bin());
-    cmd.args([
-        "-fsSL",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--max-redirs",
-        "3",
-        "--max-time",
-        "20",
-        "--max-filesize",
-        &MAX_FETCH_BYTES.to_string(),
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "-H",
-        "Accept: application/json",
-        "--config",
-        "-",
-    ]);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(cfg.as_bytes())
-            .map_err(|e| format!("Failed passing curl config: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("Failed waiting for curl: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
-            format!("Tabor request failed ({})", out.status)
-        } else {
-            format!("Tabor request failed: {msg}")
-        });
-    }
-    if out.stdout.len() > MAX_FETCH_BYTES {
-        return Err("Tabor response exceeds 16 MB limit".into());
-    }
-    serde_json::from_slice(&out.stdout).or_else(|_| Ok(json!({ "ok": true })))
-}
-
-/// Resolves optional Tabor Shelf HTTP endpoint from env vars (`TABOR_SHELF_URL` / `TABOR_SHELF_TOKEN`)
-/// or `~/.atomic-tabor-http.json` (`{ "baseUrl": "https://...", "tokenFile": "..." }`).
-pub fn resolve_tabor_endpoint() -> Result<TaborEndpoint, String> {
-    if let Ok(url) = std::env::var("TABOR_SHELF_URL")
-        && !url.trim().is_empty()
-    {
-        let base_url = validate_https_url(url.trim_end_matches('/'))?;
-        let token = std::env::var("TABOR_SHELF_TOKEN")
-            .ok()
-            .filter(|t| !t.trim().is_empty());
-        return Ok(TaborEndpoint { base_url, token });
-    }
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        let cfg_path = PathBuf::from(home).join(".atomic-tabor-http.json");
-        if let Ok(raw) = fs::read(&cfg_path)
-            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
-            && let Some(url) = v.get("baseUrl").and_then(Value::as_str)
-        {
-            let base_url = validate_https_url(url.trim_end_matches('/'))?;
-            let token = v
-                .get("tokenFile")
-                .and_then(Value::as_str)
-                .and_then(|p| fs::read_to_string(p).ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            return Ok(TaborEndpoint { base_url, token });
-        }
-    }
-    Err("Set TABOR_SHELF_URL (or ~/.atomic-tabor-http.json) to connect Tabor".into())
+    crate::encoding::fetch_public(&crate::encoding::WebGet {
+        url: &url,
+        accept,
+        bearer: sanitize_bearer(bearer)?,
+        max_bytes: MAX_FETCH_BYTES,
+        own_server,
+    })
 }
 
 pub fn provenance_from_reference(r: &Reference) -> SourceMapProvenance {
@@ -508,7 +319,6 @@ pub fn provenance_from_reference(r: &Reference) -> SourceMapProvenance {
         } else {
             r.adapter.clone()
         },
-        tabor_inbox_id: r.tabor_inbox_id.clone(),
     }
 }
 
@@ -559,7 +369,6 @@ pub fn build_reference_with_sidecar(
         } else {
             meta.adapter.trim().to_ascii_lowercase()
         },
-        tabor_inbox_id: meta.tabor_inbox_id,
     };
     let prov = provenance_from_reference(&photo);
     let sidecar = serde_json::to_vec_pretty(&prov).map_err(|e| e.to_string())?;
@@ -623,7 +432,7 @@ pub fn search_taste_bank(root: &Path, query: &str, limit: usize) -> Vec<SourceCa
             {
                 continue;
             }
-            let Ok(raw) = fs::read(&p) else {
+            let Ok(raw) = crate::encoding::read_file_bounded(&p, 256 * 1024) else {
                 continue;
             };
             let Ok(prov) = serde_json::from_slice::<SourceMapProvenance>(&raw) else {
@@ -702,6 +511,9 @@ pub fn import_candidate(
     save_bank: bool,
 ) -> Result<Reference, String> {
     let bytes = if let Some(local) = cand.local_file.as_deref() {
+        if crate::encoding::is_unc_or_device_path(Path::new(local)) {
+            return Err("Network paths can't be imported. Copy the picture to this computer first".into());
+        }
         references::bytes(Path::new(local))?
     } else if let Some(url) = cand.image_url.as_deref() {
         curl_get_bytes(url, None, "image/*")?
@@ -722,7 +534,6 @@ pub fn import_candidate(
             use_basis: cand.use_basis.clone(),
             license: cand.license.clone(),
             adapter: cand.adapter.clone(),
-            tabor_inbox_id: None,
         },
     )?;
     if save_bank {
@@ -789,6 +600,18 @@ pub(crate) fn parse_arena_candidates(doc: &Value, default_tag: &str, cap: usize)
     out
 }
 
+fn check_arena_slug(slug: &str) -> Result<(), String> {
+    if slug.is_empty()
+        || slug.len() > 120
+        || !slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err("Enter an Are.na channel slug (letters, numbers, hyphens)".into());
+    }
+    Ok(())
+}
+
 /// Searches public Are.na blocks (`https://api.are.na/v2/search/blocks?q=...`) or fetches a channel if a slug is passed.
 pub fn search_arena(query: &str, limit: usize) -> Result<Vec<SourceCandidate>, String> {
     let q = query.trim();
@@ -804,6 +627,7 @@ pub fn search_arena(query: &str, limit: usize) -> Result<Vec<SourceCandidate>, S
             .filter(|s| !s.is_empty())
             .next_back()
             .unwrap_or("");
+        check_arena_slug(slug)?;
         format!("https://api.are.na/v2/channels/{slug}/contents?per={cap}")
     } else {
         format!(
@@ -841,14 +665,7 @@ pub fn pull_arena_channel(
         .filter(|s| !s.is_empty())
         .next_back()
         .unwrap_or("");
-    if slug.is_empty()
-        || slug.len() > 120
-        || !slug
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        return Err("Enter an Are.na channel slug (letters, numbers, hyphens)".into());
-    }
+    check_arena_slug(slug)?;
     let cap = limit.clamp(1, 12);
     let api_url = format!("https://api.are.na/v2/channels/{slug}/contents?per={cap}");
     let token = std::env::var("ARENA_ACCESS_TOKEN")
@@ -975,17 +792,9 @@ pub fn search_wikimedia(query: &str, limit: usize) -> Result<Vec<SourceCandidate
         "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={}&gsrlimit={cap}&prop=imageinfo&iiprop=url|mime|extmetadata&iiurlwidth=1200&format=json",
         url_encode_query(q)
     );
-    let token = std::env::var("ARENA_ACCESS_TOKEN")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let raw = curl_get_bytes(&url, token.as_deref(), "application/json").map_err(|e| {
-        if e.contains("403") || e.contains("401") {
-            "Are.na search requires ARENA_ACCESS_TOKEN (or paste a public channel URL/slug)".into()
-        } else {
-            e
-        }
-    })?;
+    // Public API: never send a token here (the Are.na one belongs to api.are.na only).
+    let raw = curl_get_bytes(&url, None, "application/json")
+        .map_err(|e| format!("Wikimedia search failed: {e}"))?;
     let doc: Value =
         serde_json::from_slice(&raw).map_err(|e| format!("Invalid Wikimedia response: {e}"))?;
     Ok(parse_wikimedia_candidates(&doc, q, cap))
@@ -993,8 +802,11 @@ pub fn search_wikimedia(query: &str, limit: usize) -> Result<Vec<SourceCandidate
 
 /// Parses Inspicado / Mobbin catalog JSON (`items` / `screens` / `flows` / `brands` / `sites` / `hooks`)
 /// into `SourceCandidate`s.
+/// `folder` is where the catalog file sits. Its pictures must be in there too; a catalog from the
+/// web has no folder and can't name local files.
 pub(crate) fn parse_inspicado_catalog(
     doc: &Value,
+    folder: Option<&Path>,
     query: &str,
     kind: &str,
     cap: usize,
@@ -1065,8 +877,10 @@ pub(crate) fn parse_inspicado_catalog(
             .get("localFile")
             .or_else(|| item.get("path"))
             .and_then(Value::as_str)
-            .filter(|p| Path::new(p).is_file())
-            .map(str::to_owned);
+            .zip(folder)
+            .filter(|(p, _)| !crate::encoding::is_unc_or_device_path(Path::new(p)))
+            .and_then(|(p, dir)| crate::encoding::confine_existing_file(dir, &dir.join(p)).ok())
+            .map(|p| p.display().to_string());
         if image_url.is_none() && local_file.is_none() {
             continue;
         }
@@ -1132,10 +946,10 @@ pub fn search_inspicado(
         paths.push(h.join(".atomic-taste-bank/mobbin-export.json"));
     }
     for p in paths {
-        if let Ok(raw) = fs::read(&p)
+        if let Ok(raw) = crate::encoding::read_file_bounded(&p, MAX_FETCH_BYTES as u64)
             && let Ok(doc) = serde_json::from_slice::<Value>(&raw)
         {
-            out.extend(parse_inspicado_catalog(&doc, query, kind, cap));
+            out.extend(parse_inspicado_catalog(&doc, p.parent(), query, kind, cap));
             if out.len() >= cap {
                 out.truncate(cap);
                 return Ok(out);
@@ -1152,200 +966,20 @@ pub fn search_inspicado(
             url_encode_query(query),
             url_encode_query(if kind.is_empty() { "screens" } else { kind })
         );
-        if let Ok(raw) = curl_get_bytes(&url, token.as_deref(), "application/json")
+        if let Ok(raw) = get_bytes(&url, token.as_deref(), "application/json", true)
             && let Ok(doc) = serde_json::from_slice::<Value>(&raw)
         {
-            out.extend(parse_inspicado_catalog(&doc, query, kind, cap));
+            out.extend(parse_inspicado_catalog(&doc, None, query, kind, cap));
             out.truncate(cap);
         }
     }
     Ok(out)
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboxPullReport {
-    pub imported: Vec<Reference>,
-    pub acked: usize,
-    pub skipped: usize,
-    pub dry_run: bool,
-}
-
-/// Pulls pending mobile captures targeted for Atomic from Tabor's Mobile Capture Feeder
-/// (`GET /api/inbox/pull?target=atomic`), stores valid image assets + `.source-map.json` sidecars locally,
-/// optionally saves to Taste Bank, and idempotently acks each imported item (`POST /api/inbox/:id/ack`).
-pub fn pull_tabor_inbox_with_options(
-    root: &Path,
-    existing: &[Reference],
-    ack: bool,
-    save_bank: bool,
-    dry_run: bool,
-    project_ref: &str,
-) -> Result<InboxPullReport, String> {
-    let ep = resolve_tabor_endpoint()?;
-    let url = format!("{}/api/inbox/pull?target=atomic", ep.base_url);
-    let raw = curl_get_bytes(&url, ep.token.as_deref(), "application/json")?;
-    let doc: Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("Invalid Tabor inbox JSON: {e}"))?;
-    let items = doc
-        .get("items")
-        .or_else(|| doc.get("captures"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut imported = Vec::new();
-    let mut acked = 0usize;
-    let mut skipped = 0usize;
-    for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
-            skipped += 1;
-            continue;
-        };
-        if existing
-            .iter()
-            .any(|r| r.tabor_inbox_id.as_deref() == Some(id))
-        {
-            skipped += 1;
-            continue;
-        }
-        let img_url = item
-            .get("imageUrl")
-            .or_else(|| item.get("image_url"))
-            .or_else(|| item.get("url"))
-            .and_then(Value::as_str)
-            .filter(|u| u.starts_with("https://"));
-        let Some(img_url) = img_url else {
-            skipped += 1;
-            continue;
-        };
-        let title = item
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("Tabor Mobile Capture")
-            .to_owned();
-        let source = item
-            .get("sourceUrl")
-            .or_else(|| item.get("url"))
-            .and_then(Value::as_str)
-            .filter(|u| u.starts_with("https://"))
-            .unwrap_or(img_url)
-            .to_owned();
-        let note = item
-            .get("note")
-            .or_else(|| item.get("summary"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let tags = item
-            .get("tags")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_else(|| vec!["mobile-capture".into()]);
-
-        let meta = SourceMapMeta {
-            title,
-            creator: item
-                .get("creator")
-                .and_then(Value::as_str)
-                .unwrap_or("Tabor Inbox")
-                .to_owned(),
-            source,
-            media_kind: "reference".into(),
-            note,
-            tags,
-            project_ref: project_ref.to_owned(),
-            use_basis: "design-reference".into(),
-            license: String::new(),
-            adapter: "tabor-feeder".into(),
-            tabor_inbox_id: Some(id.to_owned()),
-        };
-
-        let Ok(bytes) = curl_get_bytes(img_url, None, "image/*") else {
-            skipped += 1;
-            continue;
-        };
-        let Ok((photo, _prov, sidecar)) = build_reference_with_sidecar(&bytes, meta) else {
-            skipped += 1;
-            continue;
-        };
-        if !dry_run {
-            if references::accept(root, &photo, &bytes).is_err() {
-                skipped += 1;
-                continue;
-            }
-            let _ = atomic_write(&root.join(sidecar_rel_path(&photo.file)), &sidecar);
-            if save_bank {
-                let _ = save_to_taste_bank(root, &photo, &bytes);
-            }
-            if ack {
-                let ack_url = format!("{}/api/inbox/{}/ack", ep.base_url, id);
-                if curl_post_json(&ack_url, ep.token.as_deref(), &json!({ "target": "atomic" }))
-                    .is_ok()
-                {
-                    acked += 1;
-                }
-            }
-        }
-        imported.push(photo);
-    }
-    Ok(InboxPullReport {
-        imported,
-        acked,
-        skipped,
-        dry_run,
-    })
-}
-
-pub fn pull_tabor_inbox(root: &Path, existing: &[Reference]) -> Result<(Vec<Reference>, usize), String> {
-    let rep = pull_tabor_inbox_with_options(root, existing, true, true, false, "")?;
-    Ok((rep.imported, rep.acked))
-}
-
-/// Publishes a read-only HTML snapshot (`journey_preview` or `design_system_preview`) to Tabor.
-pub fn publish_tabor_snapshot(
-    kind: &str,
-    title: &str,
-    project_id: &str,
-    html_path: &Path,
-) -> Result<String, String> {
-    if !matches!(kind, "journey_preview" | "design_system_preview") {
-        return Err(format!("Unsupported Tabor snapshot kind '{kind}'"));
-    }
-    let html = fs::read_to_string(html_path)
-        .map_err(|e| format!("Failed reading HTML snapshot: {e}"))?;
-    if html.len() > 2_000_000 {
-        return Err("HTML snapshot exceeds Tabor's 2 MB cap".into());
-    }
-    let ep = resolve_tabor_endpoint()?;
-    let url = format!("{}/v1/pages", ep.base_url);
-    let resp = curl_post_json(
-        &url,
-        ep.token.as_deref(),
-        &json!({
-            "kind": kind,
-            "title": title,
-            "projectId": project_id,
-            "readOnly": true,
-            "html": html,
-        }),
-    )?;
-    let link = resp
-        .get("url")
-        .or_else(|| resp.pointer("/page/url"))
-        .and_then(Value::as_str)
-        .unwrap_or(&ep.base_url);
-    Ok(format!("Published read-only {kind} to {link}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn sample_png() -> Vec<u8> {
         let mut png = Vec::new();
@@ -1354,6 +988,23 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         png
+    }
+
+    #[test]
+    fn the_arena_token_only_goes_to_arena() {
+        // SAFETY: tests only read this variable through std, which locks it, and none depends on it.
+        unsafe { std::env::set_var("ARENA_ACCESS_TOKEN", "arena-test-token") };
+        RECORDED_GETS.set(Some(Vec::new()));
+        let _ = search_wikimedia("bauhaus poster", 3);
+        let _ = search_arena("bauhaus poster", 3);
+        let sent = RECORDED_GETS.take().unwrap();
+        unsafe { std::env::remove_var("ARENA_ACCESS_TOKEN") };
+
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].0.starts_with("https://commons.wikimedia.org/"));
+        assert_eq!(sent[0].1, None, "Wikimedia must not receive a token");
+        assert!(sent[1].0.starts_with("https://api.are.na/"));
+        assert_eq!(sent[1].1.as_deref(), Some("arena-test-token"));
     }
 
     #[test]
@@ -1379,7 +1030,6 @@ mod tests {
                 use_basis: "design-reference".into(),
                 license: "CC-BY-4.0".into(),
                 adapter: "inspicado".into(),
-                tabor_inbox_id: Some("cap-123".into()),
             },
         )
         .unwrap();
@@ -1451,9 +1101,43 @@ mod tests {
                 "tags": ["dark", "inbox"]
             }]
         });
-        let insp = parse_inspicado_catalog(&insp_doc, "linear", "flow", 5);
+        let insp = parse_inspicado_catalog(&insp_doc, None, "linear", "flow", 5);
         assert_eq!(insp.len(), 1);
         assert_eq!(insp[0].media_kind, "flow");
         assert_eq!(insp[0].creator, "Linear");
+    }
+
+    #[test]
+    fn catalogs_only_name_pictures_in_their_own_folder() {
+        let base = std::env::temp_dir().join(format!("atomic-catalog-{}", uuid::Uuid::new_v4().simple()));
+        let bank = base.join("proj/.atomic-taste-bank");
+        fs::create_dir_all(&bank).unwrap();
+        for file in [bank.join("in.png"), base.join("secret.png")] {
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255])).save(file).unwrap();
+        }
+        let secret = base.join("secret.png").display().to_string();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&secret, bank.join("link.png")).unwrap();
+        let names = ["in.png", secret.as_str(), "../../secret.png", "link.png", "//host.invalid/share/a.png"];
+        let doc = json!({ "items": names.map(|n| json!({ "title": n, "localFile": n })) });
+        fs::write(bank.join("inspicado-catalog.json"), doc.to_string()).unwrap();
+
+        let hits = parse_inspicado_catalog(&doc, Some(&bank), "", "", 24);
+        assert_eq!(hits.iter().map(|h| h.title.as_str()).collect::<Vec<_>>(), ["in.png"]);
+        assert!(import_candidate(&base.join("proj"), &hits[0], "", false).is_ok());
+        // An answer from the web can't name files on this computer.
+        assert!(parse_inspicado_catalog(&doc, None, "", "", 24).is_empty());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn channel_links_cannot_reach_other_arena_addresses() {
+        RECORDED_GETS.set(Some(Vec::new()));
+        assert!(search_arena("https://www.are.na/me/x?per=1&extra=2", 3).is_err());
+        assert!(search_arena("https://www.are.na/me/..", 3).is_err());
+        assert!(RECORDED_GETS.with_borrow(|l| l.as_ref().unwrap().is_empty()));
+        let _ = search_arena("https://www.are.na/me/good-slug", 3);
+        let sent = RECORDED_GETS.take().unwrap();
+        assert_eq!(sent[0].0, "https://api.are.na/v2/channels/good-slug/contents?per=3");
     }
 }

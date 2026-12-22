@@ -109,7 +109,8 @@ impl SlateContext {
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
             .ok_or("Invalid Slate context path")?;
-        let raw = fs::read(path).map_err(|e| format!("Cannot read Slate context: {e}"))?;
+        let raw = crate::encoding::read_limited(path, 1024 * 1024)
+            .map_err(|e| format!("Cannot read Slate context: {e}"))?;
         let doc: Value = serde_json::from_slice(&raw)
             .map_err(|e| format!("Invalid Slate context JSON: {e}"))?;
         if doc.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
@@ -138,8 +139,9 @@ impl SlateContext {
         };
         let backdrop_pixels = match &backdrop_path {
             Some(p) => {
-                let bytes = fs::read(p).map_err(|e| format!("Cannot read Slate backdrop: {e}"))?;
-                let im = image::load_from_memory(&bytes)
+                let bytes = crate::encoding::read_limited(p, 64 * 1024 * 1024)
+                    .map_err(|e| format!("Cannot read Slate backdrop: {e}"))?;
+                let im = crate::image_asset::decode_preview(&bytes)
                     .map_err(|e| format!("Invalid Slate backdrop image: {e}"))?
                     .into_rgba8();
                 Some(rune::Pixels::from_rgba(im.width(), im.height(), im.into_raw()))
@@ -228,6 +230,10 @@ fn runner() -> Option<PathBuf> {
         .map(PathBuf::from)
         .map(|p| p.join("Programs").join("Slate").join("Slate.exe"))
         .filter(|x| x.is_absolute() && x.is_file())
+}
+/// True when the Slate runner is installed on this computer.
+pub fn installed() -> bool {
+    runner().is_some()
 }
 impl Job {
     pub fn new(

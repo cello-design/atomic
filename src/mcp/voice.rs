@@ -3,8 +3,8 @@
 //! Security & boundary invariants:
 //! - Invoked ONLY at explicit MCP boundaries (`atomic_lint`, `atomic_create`, `atomic_edit`,
 //!   `atomic_branch` accept), NEVER from continuous UI lint (`crate::lint::check*`).
-//! - Resolves only an operator-controlled absolute executable from `ATOMIC_VOICE_CLI` or
-//!   user-owned `~/.local/bin/kit-work` / `~/.local/bin/kit`. Never searches `PATH`, never
+//! - Runs only the absolute executable the person set in `ATOMIC_VOICE_CLI`, and does nothing
+//!   when it is not set. Never searches `PATH` or the home folder, never
 //!   executes from project directories, never accepts CLI paths from project files or tool args.
 //! - Runs directly with fixed args `["voice", "check", "--mode", "longform", "--json", "-"]`
 //!   via stdin, with no shell, no network, bounded input, bounded stdout/stderr, and a hard timeout.
@@ -40,6 +40,8 @@ pub(crate) enum VoiceCheckStatus {
     Unavailable,
     Malformed,
     TimedOut,
+    /// `ATOMIC_VOICE_CLI` is not set, so nothing ran.
+    NotConfigured,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -132,6 +134,10 @@ pub(crate) struct VoiceCheckReport {
 }
 
 impl VoiceCheckReport {
+    pub(crate) fn is_configured(&self) -> bool {
+        self.status != VoiceCheckStatus::NotConfigured
+    }
+
     pub(crate) fn is_blocking(&self) -> bool {
         self.blocking
     }
@@ -158,6 +164,7 @@ impl VoiceCheckReport {
             VoiceCheckStatus::Unavailable => "unavailable",
             VoiceCheckStatus::Malformed => "malformed",
             VoiceCheckStatus::TimedOut => "timed_out",
+            VoiceCheckStatus::NotConfigured => "not_configured",
         }
     }
 }
@@ -166,15 +173,21 @@ impl VoiceCheckReport {
 #[derive(Clone, Debug)]
 pub(crate) struct VoiceEnv {
     pub explicit_cli: Option<OsString>,
-    pub home_dir: Option<PathBuf>,
 }
 
 impl VoiceEnv {
     pub(crate) fn from_process() -> Self {
         Self {
             explicit_cli: std::env::var_os(VOICE_CLI_ENV),
-            home_dir: std::env::var_os("HOME").map(PathBuf::from),
         }
+    }
+
+    /// True when `ATOMIC_VOICE_CLI` names a program. Empty and `off` count as not set.
+    fn configured(&self) -> bool {
+        self.explicit_cli.as_ref().is_some_and(|raw| {
+            let value = raw.to_string_lossy().trim().to_ascii_lowercase();
+            !matches!(value.as_str(), "" | "off" | "none" | "disabled" | "false" | "0")
+        })
     }
 }
 
@@ -327,6 +340,27 @@ pub(crate) fn check_scene_with(
     env: &VoiceEnv,
     limits: VoiceLimits,
 ) -> VoiceCheckReport {
+    if !env.configured() {
+        return VoiceCheckReport {
+            status: VoiceCheckStatus::NotConfigured,
+            verified: false,
+            blocking: false,
+            scope,
+            policy_version: None,
+            mode: None,
+            word_count: None,
+            checked_node_count: 0,
+            fail_count: 0,
+            warning_count: 0,
+            fails: Vec::new(),
+            warnings: Vec::new(),
+            truncated_fail_count: 0,
+            truncated_warning_count: 0,
+            input_truncated: false,
+            skipped: VoiceSkippedCounts::default(),
+            reason: None,
+        };
+    }
     let extracted = extract_copy(scene, pack, baseline, skip_drafts, limits);
     if extracted.checked_node_count == 0 || extracted.stdin_text.trim().is_empty() {
         return VoiceCheckReport {
@@ -386,47 +420,22 @@ pub(crate) fn check_scene_with(
 }
 
 fn resolve_trusted_cli(env: &VoiceEnv) -> CliResolution {
-    if let Some(raw) = env.explicit_cli.as_ref() {
-        let s = raw.to_string_lossy();
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            let lower = trimmed.to_ascii_lowercase();
-            if matches!(lower.as_str(), "off" | "none" | "disabled" | "false" | "0") {
-                return CliResolution::Unavailable(
-                    "Trusted local voice CLI disabled via operator environment; external voice policy remains unverified.".to_owned(),
-                );
-            }
-            let path = PathBuf::from(trimmed);
-            if !path.is_absolute() {
-                return CliResolution::Unavailable(
-                    "Configured ATOMIC_VOICE_CLI must be an absolute executable path; ignoring non-absolute path.".to_owned(),
-                );
-            }
-            return match validate_trusted_executable(&path, None) {
-                Ok(()) => CliResolution::Available(path),
-                Err(msg) => CliResolution::Unavailable(format!(
-                    "Configured ATOMIC_VOICE_CLI is unavailable ({msg}); external voice policy remains unverified."
-                )),
-            };
-        }
+    let raw = env.explicit_cli.clone().unwrap_or_default();
+    let path = PathBuf::from(raw.to_string_lossy().trim());
+    if !path.is_absolute() {
+        return CliResolution::Unavailable(
+            "Configured ATOMIC_VOICE_CLI must be an absolute executable path; ignoring non-absolute path.".to_owned(),
+        );
     }
-
-    if let Some(home) = env.home_dir.as_ref().filter(|p| p.is_absolute()) {
-        let local_bin = home.join(".local").join("bin");
-        for name in ["kit-work", "kit"] {
-            let candidate = local_bin.join(name);
-            if candidate.exists() && validate_trusted_executable(&candidate, Some(home)).is_ok() {
-                return CliResolution::Available(candidate);
-            }
-        }
+    match validate_trusted_executable(&path) {
+        Ok(()) => CliResolution::Available(path),
+        Err(msg) => CliResolution::Unavailable(format!(
+            "Configured ATOMIC_VOICE_CLI is unavailable ({msg}); external voice policy remains unverified."
+        )),
     }
-
-    CliResolution::Unavailable(
-        "No trusted local voice CLI found (~/.local/bin/kit-work, ~/.local/bin/kit, or operator ATOMIC_VOICE_CLI); external voice policy remains unverified.".to_owned(),
-    )
 }
 
-fn validate_trusted_executable(path: &Path, expected_owner_home: Option<&Path>) -> Result<(), &'static str> {
+fn validate_trusted_executable(path: &Path) -> Result<(), &'static str> {
     let meta = std::fs::metadata(path).map_err(|_| "executable not found or unreadable")?;
     if !meta.is_file() {
         return Err("target is not a regular file");
@@ -445,12 +454,6 @@ fn validate_trusted_executable(path: &Path, expected_owner_home: Option<&Path>) 
             if (sym.mode() & 0o002) != 0 {
                 return Err("symlink entry is world-writable");
             }
-            if let Some(home) = expected_owner_home
-                && let Ok(home_meta) = std::fs::metadata(home)
-                && sym.uid() != home_meta.uid()
-            {
-                return Err("entry is not owned by the current user");
-            }
         }
         if let Some(parent) = path.parent()
             && let Ok(pmeta) = std::fs::metadata(parent)
@@ -459,7 +462,6 @@ fn validate_trusted_executable(path: &Path, expected_owner_home: Option<&Path>) 
             return Err("parent directory is world-writable");
         }
     }
-    let _ = expected_owner_home;
     Ok(())
 }
 
@@ -1509,8 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_cli_in_isolated_home_reports_unavailable_without_blocking() {
-        let dir = temp_dir("missing");
+    fn without_a_configured_cli_nothing_in_the_home_folder_runs() {
         let mut scene = Scene::default();
         let pack = crate::pack::editorial_warm();
         let frame = add_frame(&mut scene, "Hero");
@@ -1518,7 +1519,6 @@ mod tests {
 
         let env = VoiceEnv {
             explicit_cli: None,
-            home_dir: Some(dir.clone()),
         };
         let rep = check_scene_with(
             &scene,
@@ -1529,11 +1529,13 @@ mod tests {
             &env,
             VoiceLimits::default(),
         );
-        assert_eq!(rep.status, VoiceCheckStatus::Unavailable);
+        assert_eq!(rep.status, VoiceCheckStatus::NotConfigured);
         assert!(!rep.verified);
         assert!(!rep.blocking);
-        assert!(rep.reason.is_some());
-        let _ = fs::remove_dir_all(dir);
+        assert_eq!(rep.reason, None);
+        for off in ["", "off", " None "] {
+            assert!(!VoiceEnv { explicit_cli: Some(off.into()) }.configured());
+        }
     }
 
     #[test]
@@ -1541,7 +1543,6 @@ mod tests {
         let dir = temp_dir("rel");
         let env = VoiceEnv {
             explicit_cli: Some(OsString::from("kit")),
-            home_dir: Some(dir.clone()),
         };
         match resolve_trusted_cli(&env) {
             CliResolution::Unavailable(msg) => assert!(msg.contains("absolute"), "{msg}"),
@@ -1562,16 +1563,15 @@ mod tests {
         let h_id = add_text(&mut scene, "Hero Headline", "First clean line.", "headline", Some(frame));
         let b_id = add_text(&mut scene, "Hero Body", "Second line with issue.", "body", Some(frame));
 
-        // 1. Positive (passed) via ~/.local/bin/kit-work
-        let _kit = write_fake_cli(
+        // 1. Positive (passed)
+        let kit = write_fake_cli(
             &local_bin,
             "kit-work",
             r#"cat >/dev/null
 printf '{"ok":true,"mode":"longform","wordCount":7,"fails":[],"warnings":[],"policyVersion":"1.6.1","structure":"markdown","scope":"document"}\n'"#,
         );
         let home_env = VoiceEnv {
-            explicit_cli: None,
-            home_dir: Some(dir.clone()),
+            explicit_cli: Some(kit.into_os_string()),
         };
         let passed = check_scene_with(
             &scene,
@@ -1602,7 +1602,6 @@ printf '{"ok":true,"mode":"longform","wordCount":7,"fails":[],"warnings":[{"rule
             false,
             &VoiceEnv {
                 explicit_cli: Some(warn_cli.into_os_string()),
-                home_dir: Some(dir.clone()),
             },
             VoiceLimits::default(),
         );
@@ -1629,7 +1628,6 @@ exit 1"#,
             false,
             &VoiceEnv {
                 explicit_cli: Some(fail_cli.into_os_string()),
-                home_dir: Some(dir.clone()),
             },
             VoiceLimits::default(),
         );
@@ -1650,7 +1648,6 @@ exit 1"#,
             false,
             &VoiceEnv {
                 explicit_cli: Some(bad_cli.into_os_string()),
-                home_dir: Some(dir.clone()),
             },
             VoiceLimits::default(),
         );
@@ -1670,7 +1667,6 @@ exit 1"#,
             false,
             &VoiceEnv {
                 explicit_cli: Some(slow_cli.into_os_string()),
-                home_dir: Some(dir.clone()),
             },
             fast_limits,
         );
@@ -1694,7 +1690,6 @@ exit 1"#,
             false,
             &VoiceEnv {
                 explicit_cli: Some(loud_cli.into_os_string()),
-                home_dir: Some(dir.clone()),
             },
             small_out,
         );
@@ -1720,7 +1715,6 @@ exit 1"#,
             false,
             &VoiceEnv {
                 explicit_cli: Some(pwd_cli.into_os_string()),
-                home_dir: Some(dir.clone()),
             },
             VoiceLimits::default(),
         );
@@ -1748,7 +1742,6 @@ exit 1"#,
             false,
             &VoiceEnv {
                 explicit_cli: Some(child_leak_cli.into_os_string()),
-                home_dir: Some(dir.clone()),
             },
             fast_limits,
         );

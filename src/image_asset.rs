@@ -66,7 +66,29 @@ fn decode_rgba_bounded(raw: &[u8]) -> Result<RgbaImage, String> {
     Ok(decoded.into_rgba8())
 }
 
-fn validate_relative_lexical(rel: &str) -> Result<&Path, String> {
+/// Decodes an image that is only shown, never imported. Built screenshots can be taller than an
+/// imported picture may be, so this allows longer sides but keeps the pixel and memory limits.
+pub(crate) fn decode_preview(raw: &[u8]) -> Result<image::DynamicImage, String> {
+    const MAX_SIDE: u32 = 16_384;
+    let reader = || {
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        limits.max_alloc = Some(MAX_DECODED_PIXELS * 4 + 4 * 1024 * 1024);
+        image::ImageReader::new(Cursor::new(raw)).with_guessed_format().map(|mut r| {
+            r.limits(limits);
+            r
+        })
+    };
+    let bad = |e: String| format!("Unsupported or corrupt image: {e}");
+    let (w, h) = reader().map_err(|e| bad(e.to_string()))?.into_dimensions().map_err(|e| bad(e.to_string()))?;
+    if u64::from(w) * u64::from(h) > MAX_DECODED_PIXELS {
+        return Err(format!("Image is too large to show ({w}×{h})"));
+    }
+    reader().map_err(|e| bad(e.to_string()))?.decode().map_err(|e| bad(e.to_string()))
+}
+
+pub(crate) fn validate_relative_lexical(rel: &str) -> Result<&Path, String> {
     if rel.is_empty()
         || rel.len() > 240
         || rel.starts_with('/')
@@ -140,6 +162,7 @@ pub fn stage_file(src: &Path) -> Result<(String, u32, u32, Vec<u8>), String> {
 pub fn commit_staged(project_dir: &Path, rel: &str, bytes: &[u8]) -> Result<(), String> {
     let rel_path = validate_relative_lexical(rel)?;
     let dst = project_dir.join(rel_path);
+    crate::pages::reject_links_inside(project_dir, &dst)?;
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Cannot create images folder: {e}"))?;
     }
@@ -185,6 +208,7 @@ pub fn copy_all(from_root: &Path, to_root: &Path, scene: &crate::scene::Scene) -
         }
         let src = safe_relative_path(from_root, rel)?;
         let dst = to_root.join(validate_relative_lexical(rel)?);
+        crate::pages::reject_links_inside(to_root, &dst)?;
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Cannot create images folder: {e}"))?;
         }
@@ -264,40 +288,72 @@ impl BoundedRgbaCache {
     }
 }
 
+struct CanvasImage {
+    stamp: Option<FileStamp>,
+    px: rune::Pixels,
+    bytes: usize,
+    /// Decoded size of the file. Larger than `bytes` once this copy was reduced to fit.
+    full_bytes: usize,
+}
+
+/// Canvas copies of project images, never more than `MAX_RGBA_CACHE_BYTES` in total.
+///
+/// Images on the page being drawn (`in_use`) are never evicted. When they don't all fit at full
+/// size, the largest copies are halved in place until they do, so an edit never decodes again.
 #[derive(Default)]
 struct BoundedPixelsCache {
-    entries: HashMap<CacheKey, (Option<FileStamp>, rune::Pixels, usize)>,
+    entries: HashMap<CacheKey, CanvasImage>,
     order: VecDeque<CacheKey>,
+    in_use: HashSet<CacheKey>,
     total_bytes: usize,
 }
 
 impl BoundedPixelsCache {
-    fn get(&self, key: &CacheKey) -> Option<&(Option<FileStamp>, rune::Pixels, usize)> {
-        self.entries.get(key)
+    /// The cached copy, unless the file changed or a reduced copy now has room at full size.
+    fn get(&self, key: &CacheKey, stamp: Option<FileStamp>) -> Option<rune::Pixels> {
+        let hit = self.entries.get(key).filter(|e| e.stamp == stamp)?;
+        if hit.bytes < hit.full_bytes {
+            let others: usize = self
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != key && self.in_use.contains(*k))
+                .map(|(_, e)| e.bytes)
+                .sum();
+            if others.saturating_add(hit.full_bytes) <= MAX_RGBA_CACHE_BYTES {
+                return None;
+            }
+        }
+        Some(hit.px.clone())
     }
 
     fn remove(&mut self, key: &CacheKey) {
-        if let Some((_, _, prev_bytes)) = self.entries.remove(key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev_bytes);
+        if let Some(prev) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
             self.order.retain(|k| k != key);
         }
     }
 
-    fn insert(&mut self, key: CacheKey, stamp: Option<FileStamp>, px: rune::Pixels, entry_bytes: usize) {
+    fn insert(&mut self, key: CacheKey, stamp: Option<FileStamp>, px: rune::Pixels, bytes: usize) {
         self.remove(&key);
-        while !self.order.is_empty()
-            && (self.entries.len() >= MAX_RGBA_CACHE_ENTRIES
-                || self.total_bytes.saturating_add(entry_bytes) > MAX_RGBA_CACHE_BYTES)
-        {
-            if let Some(oldest) = self.order.pop_front()
-                && let Some((_, _, evicted_bytes)) = self.entries.remove(&oldest)
-            {
-                self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
-            }
-        }
-        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.order.push_back(key.clone());
-        self.entries.insert(key, (stamp, px, entry_bytes));
+        self.entries.insert(key.clone(), CanvasImage { stamp, px, bytes, full_bytes: bytes });
+        while self.entries.len() > MAX_RGBA_CACHE_ENTRIES || self.total_bytes > MAX_RGBA_CACHE_BYTES {
+            let Some(oldest) =
+                self.order.iter().find(|k| **k != key && !self.in_use.contains(*k)).cloned()
+            else {
+                break;
+            };
+            self.remove(&oldest);
+        }
+        while self.total_bytes > MAX_RGBA_CACHE_BYTES {
+            let Some(largest) = self.entries.values_mut().max_by_key(|e| e.bytes) else { break };
+            let Some((w, h, half)) = largest.px.with_rgba(halve) else { break };
+            self.total_bytes = self.total_bytes - largest.bytes + half.len();
+            largest.bytes = half.len();
+            // Same handle, so views already holding this image let go of the large copy too.
+            largest.px.set(w, h, half);
+        }
     }
 
     fn clear(&mut self) {
@@ -305,6 +361,29 @@ impl BoundedPixelsCache {
         self.order.clear();
         self.total_bytes = 0;
     }
+}
+
+/// Averages 2 × 2 blocks of straight-alpha RGBA, weighted by alpha so clear pixels don't tint edges.
+fn halve(w: u32, h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = Vec::with_capacity(nw as usize * nh as usize * 4);
+    for y in 0..nh {
+        for x in 0..nw {
+            let mut sum = [0u32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (sx, sy) = ((x * 2 + dx).min(w - 1), (y * 2 + dy).min(h - 1));
+                let i = (sy as usize * w as usize + sx as usize) * 4;
+                let a = u32::from(src[i + 3]);
+                for c in 0..3 {
+                    sum[c] += u32::from(src[i + c]) * a;
+                }
+                sum[3] += a;
+            }
+            let a = sum[3].max(1);
+            out.extend([sum[0] / a, sum[1] / a, sum[2] / a, sum[3] / 4].map(|v| v as u8));
+        }
+    }
+    (nw, nh, out)
 }
 
 fn rgba_cache() -> &'static Mutex<BoundedRgbaCache> {
@@ -368,22 +447,45 @@ pub fn load_rgba_cached(project_dir: &Path, rel: &str) -> Result<Arc<RgbaImage>,
     Ok(img)
 }
 
+/// Names the images the canvas is about to draw, so loading one never evicts another.
+pub fn use_on_canvas<'a>(images: impl Iterator<Item = (&'a Path, &'a str)>) {
+    let in_use = images.map(|(root, rel)| (root.to_path_buf(), rel.to_owned())).collect();
+    if let Ok(mut guard) = pixels_cache().lock() {
+        guard.in_use = in_use;
+    }
+}
+
 /// Cached `rune::Pixels` loader for live canvas rendering, validated against `(mtime_nanos, byte_len)`.
+/// Large pages may get reduced copies. Exports use [`load_rgba_cached`], which never reduces.
 pub fn load_pixels(project_dir: &Path, rel: &str) -> Option<rune::Pixels> {
+    load_pixels_into(pixels_cache(), project_dir, rel)
+}
+
+fn load_pixels_into(
+    cache: &Mutex<BoundedPixelsCache>,
+    project_dir: &Path,
+    rel: &str,
+) -> Option<rune::Pixels> {
     validate_relative_lexical(rel).ok()?;
     let key = (project_dir.to_path_buf(), rel.to_owned());
     let stamp = file_stamp(&project_dir.join(rel));
-    let cache = pixels_cache();
     if let Ok(guard) = cache.lock()
-        && let Some((cached_stamp, px, _)) = guard.get(&key)
-        && *cached_stamp == stamp
+        && let Some(px) = guard.get(&key, stamp)
     {
-        return Some(px.clone());
+        return Some(px);
     }
-    let rgba = load_rgba_cached(project_dir, rel).ok()?;
+    // Take a copy the export cache already holds, but don't fill that cache from the canvas.
+    let ready = rgba_cache().lock().ok().and_then(|guard| {
+        guard.get(&key).filter(|(s, ..)| *s == stamp).map(|(_, img, _)| Arc::clone(img))
+    });
+    let rgba = match ready {
+        Some(img) => RgbaImage::clone(&img),
+        None => load_rgba(project_dir, rel).ok()?,
+    };
     let fresh_stamp = file_stamp(&project_dir.join(rel));
+    let (w, h) = rgba.dimensions();
     let byte_len = rgba.as_raw().len();
-    let px = rune::Pixels::from_rgba(rgba.width(), rgba.height(), rgba.as_raw().clone());
+    let px = rune::Pixels::from_rgba(w, h, rgba.into_raw());
     if let Ok(mut guard) = cache.lock() {
         guard.insert(key, fresh_stamp, px.clone(), byte_len);
     }
@@ -482,14 +584,66 @@ mod tests {
         let cached_stamp = pixels_cache()
             .lock()
             .unwrap()
+            .entries
             .get(&(dir.clone(), rel.to_owned()))
-            .map(|(s, _, _)| *s);
+            .map(|e| e.stamp);
         assert_eq!(cached_stamp, Some(expected_stamp));
 
         clear_cache();
         assert!(rgba_cache().lock().unwrap().entries.is_empty());
         assert!(pixels_cache().lock().unwrap().entries.is_empty());
 
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Decoded bytes really held by the canvas copies, read back from the shared handles.
+    fn held(images: &[rune::Pixels]) -> usize {
+        images.iter().map(|px| px.size()).map(|(w, h)| w as usize * h as usize * 4).sum()
+    }
+
+    #[test]
+    fn a_page_over_the_image_budget_stays_bounded_and_never_decodes_twice() {
+        let dir = std::env::temp_dir().join(format!("atomic-img-budget-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("images")).unwrap();
+        // Six 48 MiB photos (288 MiB decoded) and 70 small ones: over both limits.
+        let photo = red_png_bytes(4096, 3072);
+        let small = red_png_bytes(8, 8);
+        let mut rels = Vec::new();
+        for i in 0..76 {
+            let rel = format!("images/{i}.png");
+            fs::write(dir.join(&rel), if i < 6 { &photo } else { &small }).unwrap();
+            rels.push(rel);
+        }
+        assert!(6 * 4096 * 3072 * 4 > MAX_RGBA_CACHE_BYTES);
+        let cache = Mutex::new(BoundedPixelsCache::default());
+        let use_only = |rels: &[String]| {
+            cache.lock().unwrap().in_use = rels.iter().map(|r| (dir.clone(), r.clone())).collect();
+        };
+        let rebuild = |rels: &[String]| -> Vec<rune::Pixels> {
+            use_only(rels);
+            rels.iter().map(|r| load_pixels_into(&cache, &dir, r).unwrap()).collect()
+        };
+        let first = rebuild(&rels);
+        // The view still holds every handle here, so this is what is really in memory.
+        assert!(held(&first) <= MAX_RGBA_CACHE_BYTES, "{} bytes held", held(&first));
+        assert_eq!(cache.lock().unwrap().total_bytes, held(&first));
+        for _ in 0..3 {
+            let again = rebuild(&rels);
+            assert!(
+                first.iter().zip(&again).all(|(a, b)| a.signature() == b.signature()),
+                "an edit must reuse every decoded image"
+            );
+        }
+        let reduced: Vec<_> = first.iter().filter(|px| px.size() == (2048, 1536)).collect();
+        assert_eq!(reduced.len(), 1, "only as many copies are reduced as needed");
+        assert_eq!(reduced[0].with_rgba(|_, _, p| [p[0], p[1], p[2], p[3]]), Some([220, 40, 50, 255]));
+
+        // With fewer photos on the page the reduced one comes back at full size.
+        let gone = first.iter().take(6).position(|px| px.size() == (4096, 3072)).unwrap();
+        let mut fewer = rels.clone();
+        fewer.remove(gone);
+        assert!(rebuild(&fewer)[..5].iter().all(|px| px.size() == (4096, 3072)));
+        assert!(cache.lock().unwrap().total_bytes <= MAX_RGBA_CACHE_BYTES);
         let _ = fs::remove_dir_all(dir);
     }
 

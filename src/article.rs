@@ -2,7 +2,6 @@
 //! - `root/.atomic-generated/design-system.html`: offline design-system page with live token
 //!   swatches, accessible component specimens, inline SVG artwork, typography, motion, and WCAG checks.
 //! - `root/.atomic-generated/stylescape.svg`: standalone vector visual reference board for Slate.
-//! - `root/.atomic-generated/tabor-study.json`: local Tabor research study draft (Gemini).
 
 use crate::{
     pack::{
@@ -12,14 +11,12 @@ use crate::{
     scene::Scene,
 };
 use kurbo::Rect;
-use serde::Serialize;
 use std::fmt::Write as _;
 use std::path::Path;
 
 const GENERATED_DIR: &str = ".atomic-generated";
 const HTML_FILE: &str = "design-system.html";
 const STYLESCAPE_FILE: &str = "stylescape.svg";
-const STUDY_FILE: &str = "tabor-study.json";
 
 const PALETTE_META: [(&str, &str, &str); 8] = [
     ("bg", "surface-canvas", "Page canvas"),
@@ -552,78 +549,38 @@ const SCRIPT: &str = r##"
 
 struct SceneSummary {
     layer_count: usize,
-    palette_bound: usize,
-    literal_hex: usize,
     blend_modes: Vec<String>,
     width: f64,
     height: f64,
 }
 
-#[derive(Serialize)]
-struct TaborStudy {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    provider: &'static str,
-    title: String,
-    answer: String,
-    body: TaborBody,
-}
-
-#[derive(Serialize)]
-struct TaborBody {
-    findings: Vec<TaborFinding>,
-    unknowns: String,
-    sources: Vec<serde_json::Value>,
-    figures: Vec<TaborFigure>,
-}
-
-#[derive(Serialize)]
-struct TaborFinding {
-    claim: String,
-    evidence: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    source: Option<usize>,
-}
-
-#[derive(Serialize)]
-struct TaborFigure {
-    image: String,
-    caption: String,
-}
-
-/// Regenerates local design-system HTML, standalone Slate `stylescape.svg`, and Tabor study draft
-/// JSON inside `root/.atomic-generated/` using atomic file replacement.
+/// Regenerates local design-system HTML and standalone Slate `stylescape.svg` inside
+/// `root/.atomic-generated/` using atomic file replacement.
 pub fn refresh(root: &Path, scene: &Scene, pack: &StylePack) -> Result<(), String> {
     scene.validate()?;
 
     let out_dir = root.join(GENERATED_DIR);
-    let summary = summarize_scene(scene, &pack.palette);
+    let summary = summarize_scene(scene);
     let checks = pack.contrast();
     let validation = pack.validate();
     let artwork_svg = scene.svg(&pack.palette);
 
     let html = render_html(scene, pack, &summary, &checks, &validation, &artwork_svg);
     let stylescape = render_stylescape(pack, &summary, &checks, &artwork_svg);
-    let study_bytes = render_study_json(pack, &summary, &checks, &validation)?;
 
     atomic_write(&out_dir.join(HTML_FILE), html.as_bytes()).map_err(|e| e.to_string())?;
     atomic_write(&out_dir.join(STYLESCAPE_FILE), stylescape.as_bytes())
         .map_err(|e| e.to_string())?;
-    atomic_write(&out_dir.join(STUDY_FILE), &study_bytes).map_err(|e| e.to_string())?;
     Ok(())
 }
 
-fn summarize_scene(scene: &Scene, palette: &Palette) -> SceneSummary {
-    let mut palette_bound = 0usize;
+fn summarize_scene(scene: &Scene) -> SceneSummary {
     let mut blend_modes: Vec<String> = Vec::new();
     let bounds = scene
         .order
         .iter()
         .filter_map(|&id| scene.nodes.get(id))
         .map(|n| {
-            if palette.get(&n.fill).is_some() {
-                palette_bound += 1;
-            }
             if !blend_modes.contains(&n.blend) {
                 blend_modes.push(n.blend.clone());
             }
@@ -639,8 +596,6 @@ fn summarize_scene(scene: &Scene, palette: &Palette) -> SceneSummary {
     }
     SceneSummary {
         layer_count,
-        palette_bound,
-        literal_hex: layer_count.saturating_sub(palette_bound),
         blend_modes,
         width: bounds.width().max(1.0),
         height: bounds.height().max(1.0),
@@ -739,15 +694,6 @@ fn svg_font_family(family: &str, fallback: &str) -> String {
     } else {
         format!("{}, {fallback}", escape_html(trimmed))
     }
-}
-
-fn sanitize_prose_token(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -1013,7 +959,6 @@ fn render_html(
           <figcaption>{layers} vector layer(s), viewport {w:.0} by {h:.0} units, blend modes: {blend_list}.</figcaption>
           <div class="local-links">
             <a href="./{stylescape_file}">Open stylescape.svg</a>
-            <a href="./{study_file}">Open tabor-study.json</a>
           </div>
         </figure>
         <div class="card">
@@ -1032,7 +977,6 @@ fn render_html(
         w = summary.width,
         h = summary.height,
         stylescape_file = STYLESCAPE_FILE,
-        study_file = STUDY_FILE,
     );
     if scene.order.is_empty() {
         out.push_str(
@@ -1206,7 +1150,6 @@ fn render_html(
             <select id="spec-role">
               <option value="svg">SVG vector</option>
               <option value="stylescape">Slate stylescape</option>
-              <option value="study">Tabor study JSON</option>
             </select>
           </div>
           <div class="field">
@@ -1557,194 +1500,6 @@ fn render_stylescape(
     out
 }
 
-fn render_study_json(
-    pack: &StylePack,
-    summary: &SceneSummary,
-    checks: &[ContrastCheck],
-    validation: &[String],
-) -> Result<Vec<u8>, String> {
-    let label = sanitize_prose_token(pack_label(pack));
-    let fail_count = checks.iter().filter(|c| !c.passes()).count();
-    let total_checks = checks.len();
-    let worst = checks.iter().min_by(|a, b| a.ratio.total_cmp(&b.ratio));
-
-    let title_raw = if fail_count == 0 {
-        format!(
-            "{label} passes all {total_checks} WCAG contrast checks with {} vector layers",
-            summary.layer_count
-        )
-    } else {
-        format!(
-            "{label} fails {fail_count} of {total_checks} WCAG contrast checks with {} vector layers",
-            summary.layer_count
-        )
-    };
-    let title = truncate_chars(&title_raw, 120);
-
-    let answer_raw = match (fail_count, worst) {
-        (0, Some(w)) => format!(
-            "{label} passes all {total_checks} Style Pack WCAG contrast checks, with the lowest measured pair at {:.2}:1 for {} on {}. The saved canvas contains {} vector layers, 8 color tokens, 6 type roles, and a {} motion curve. Browser font matching remains unverified until inspected with locally installed fonts.",
-            w.ratio,
-            w.fg,
-            w.bg,
-            summary.layer_count,
-            pack.motion.curve.as_str()
-        ),
-        (_, Some(w)) => format!(
-            "{label} fails {fail_count} of {total_checks} Style Pack WCAG contrast checks, with the lowest measured pair at {:.2}:1 for {} on {} against a {:.1}:1 floor. Adjust the failing palette colors before sharing this pack, while keeping the {} vector layers and {} motion tokens intact. Browser font matching remains unverified until inspected locally.",
-            w.ratio,
-            w.fg,
-            w.bg,
-            w.min,
-            summary.layer_count,
-            pack.motion.curve.as_str()
-        ),
-        _ => format!(
-            "{label} generated local design system files for {} vector layers and 8 color tokens.",
-            summary.layer_count
-        ),
-    };
-    let answer = truncate_chars(&answer_raw, 400);
-
-    let pair_details: Vec<String> = checks
-        .iter()
-        .map(|c| {
-            format!(
-                "{} ({}) on {} ({}) is {:.2}:1 (floor {:.1}:1)",
-                c.fg,
-                role_hex(&pack.palette, c.fg),
-                c.bg,
-                role_hex(&pack.palette, c.bg),
-                c.ratio,
-                c.min
-            )
-        })
-        .collect();
-
-    let wcag_claim = if fail_count == 0 {
-        format!("All {total_checks} required palette pairs meet WCAG AA contrast floors.")
-    } else {
-        format!(
-            "{fail_count} of {total_checks} required palette pairs fall below WCAG AA contrast floors."
-        )
-    };
-    let validation_note = if validation.is_empty() {
-        "Pack schema validation returned 0 errors.".to_owned()
-    } else {
-        format!(
-            "Pack schema validation reported {} issue(s).",
-            validation.len()
-        )
-    };
-    let wcag_evidence = format!(
-        "Measured sRGB relative luminance ratios across the {total_checks} Style Pack pairs: {}. {validation_note}",
-        pair_details.join(", ")
-    );
-
-    let (art_claim, art_evidence) = if summary.layer_count == 0 {
-        (
-            "The saved scene contains 0 vector layers, so the local preview falls back to a blank 512 by 512 frame.".to_owned(),
-            "Figure 1 renders the empty 512 by 512 fallback viewport alongside all 8 palette swatches so token checks stay legible before artwork is added.".to_owned(),
-        )
-    } else {
-        (
-            format!(
-                "The saved artwork exports {} vector layer(s) to the local stylescape and design system page.",
-                summary.layer_count
-            ),
-            format!(
-                "Figure 1 renders the current Scene::svg output at {:.0} by {:.0} units beside all 8 palette swatches. Out of {} layer(s), {} bind directly to palette roles and {} use literal hex fills. Blend modes present: {}.",
-                summary.width,
-                summary.height,
-                summary.layer_count,
-                summary.palette_bound,
-                summary.literal_hex,
-                summary.blend_modes.join(", ")
-            ),
-        )
-    };
-
-    let type_sizes: Vec<f64> = TYPE_META
-        .iter()
-        .filter_map(|(k, _)| pack.typography.role(k))
-        .map(|r| finite_clamped(&r.size_px, 16.0, 8.0, 320.0))
-        .collect();
-    let min_px = type_sizes
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min)
-        .min(320.0);
-    let max_px = type_sizes.iter().copied().fold(0.0, f64::max);
-
-    let enter_frames = finite_clamped(&pack.motion.enter_frames, 16.0, 1.0, 120.0);
-    let exit_frames = finite_clamped(&pack.motion.exit_frames, 10.0, 1.0, 120.0);
-    let enter_ms = (enter_frames * 1000.0 / 30.0).round() as u32;
-    let exit_ms = (exit_frames * 1000.0 / 30.0).round() as u32;
-    let (omega, zeta) = pack.spring_omega_zeta();
-
-    let tokens_claim =
-        "Typography, motion, and 3D lighting tokens resolve cleanly for local preview.".to_owned();
-    let tokens_evidence = format!(
-        "The pack defines 6 type roles spanning {:.0} px to {:.0} px using {} for display, {} for body, and {} for mono. Layout sets {:.0} px radius, {:.0} px stroke, {:.0} px padding, and {:.2} grain opacity. Motion uses the {} curve over {:.0} enter frames ({enter_ms} ms at 30 fps) and {:.0} exit frames ({exit_ms} ms), with spring stiffness {:.0}, damping {:.0} (omega {omega:.2} rad/s, zeta {zeta:.2}). The 3D preset is {} at {:.0} K key light and {:.2} roughness, with shader preset {}.",
-        min_px,
-        max_px,
-        sanitize_prose_token(&pack.typography.display.family),
-        sanitize_prose_token(&pack.typography.body.family),
-        sanitize_prose_token(&pack.typography.mono.family),
-        finite_clamped(&pack.layout.radius_px, 8.0, 0.0, 64.0),
-        finite_clamped(&pack.layout.stroke_px, 2.0, 0.0, 12.0),
-        finite_clamped(&pack.layout.pad_px, 32.0, 0.0, 128.0),
-        finite_clamped(&pack.layout.grain_opacity, 0.04, 0.0, 0.25),
-        pack.motion.curve.as_str(),
-        enter_frames,
-        exit_frames,
-        finite_clamped(&pack.motion.spring_stiffness, 260.0, 20.0, 1200.0),
-        finite_clamped(&pack.motion.spring_damping, 24.0, 1.0, 120.0),
-        pack.scene3d.look.title(),
-        finite_clamped(&pack.scene3d.key_temp_k, 4800.0, 1800.0, 12000.0),
-        finite_clamped(&pack.scene3d.roughness_base, 0.45, 0.0, 1.0),
-        active_shader_label(pack),
-    );
-
-    let study = TaborStudy {
-        kind: "research",
-        provider: "gemini",
-        title,
-        answer,
-        body: TaborBody {
-            findings: vec![
-                TaborFinding {
-                    claim: wcag_claim,
-                    evidence: wcag_evidence,
-                    source: None,
-                },
-                TaborFinding {
-                    claim: art_claim,
-                    evidence: art_evidence,
-                    source: None,
-                },
-                TaborFinding {
-                    claim: tokens_claim,
-                    evidence: tokens_evidence,
-                    source: None,
-                },
-            ],
-            unknowns: "Local HTML rendering uses system fallback fonts when the named families are not installed, because the generated page makes no network requests. Open the generated page at 200 percent zoom and with reduced motion enabled to confirm layout stability. Replace the local stylescape.svg path with an uploaded HTTPS image before publishing to Tabor.".to_owned(),
-            sources: Vec::new(),
-            figures: vec![TaborFigure {
-                image: STYLESCAPE_FILE.to_owned(),
-                caption: format!(
-                    "Figure 1. Standalone SVG stylescape for {label} displaying the current vector artwork, 8 palette swatches, 6 type roles, motion curve plot, and {total_checks} WCAG contrast checks."
-                ),
-            }],
-        },
-    };
-
-    let mut bytes = serde_json::to_vec_pretty(&study).map_err(|e| e.to_string())?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1796,7 +1551,7 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         gen_files.sort();
-        assert_eq!(gen_files, vec![HTML_FILE, STYLESCAPE_FILE, STUDY_FILE]);
+        assert_eq!(gen_files, vec![HTML_FILE, STYLESCAPE_FILE]);
 
         // Verify HTML content
         let html = fs::read_to_string(out_dir.join(HTML_FILE)).unwrap();
@@ -1821,32 +1576,6 @@ mod tests {
         assert_eq!(doc.root_element().tag_name().name(), "svg");
         assert!(svg.contains("WCAG AA 4/4"));
         assert!(svg.contains("#ffce58"));
-
-        // Verify Tabor study JSON matches study.json schema
-        let study: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(out_dir.join(STUDY_FILE)).unwrap()).unwrap();
-        assert_eq!(study["type"], "research");
-        assert_eq!(study["provider"], "gemini");
-        let title = study["title"].as_str().unwrap();
-        let answer = study["answer"].as_str().unwrap();
-        assert!(title.chars().count() <= 120, "title too long: {title}");
-        assert!(answer.chars().count() <= 400, "answer too long: {answer}");
-        let findings = study["body"]["findings"].as_array().unwrap();
-        assert_eq!(findings.len(), 3);
-        assert!(
-            findings
-                .iter()
-                .any(|f| f["evidence"].as_str().unwrap().contains("Figure 1")),
-            "expected a finding to cite Figure 1"
-        );
-        assert!(study["body"]["sources"].as_array().unwrap().is_empty());
-        assert_eq!(study["body"]["figures"][0]["image"], STYLESCAPE_FILE);
-        assert!(
-            study["body"]["figures"][0]["caption"]
-                .as_str()
-                .unwrap()
-                .starts_with("Figure 1.")
-        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1892,11 +1621,6 @@ mod tests {
         assert_eq!(doc.root_element().tag_name().name(), "svg");
         assert!(!svg.contains("<script>alert("));
 
-        let study: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(out_dir.join(STUDY_FILE)).unwrap()).unwrap();
-        assert!(study["title"].as_str().unwrap().chars().count() <= 120);
-        assert!(study["answer"].as_str().unwrap().chars().count() <= 400);
-
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1920,23 +1644,6 @@ mod tests {
         let svg = fs::read_to_string(out_dir.join(STYLESCAPE_FILE)).unwrap();
         roxmltree::Document::parse(&svg).unwrap();
         assert!(svg.contains("WCAG AA 1/4"));
-
-        let study: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(out_dir.join(STUDY_FILE)).unwrap()).unwrap();
-        assert!(study["title"].as_str().unwrap().contains("fails 3 of 4"));
-        assert!(study["answer"].as_str().unwrap().contains("1.19:1"));
-        assert!(
-            study["body"]["findings"][0]["evidence"]
-                .as_str()
-                .unwrap()
-                .contains("1.52:1")
-        );
-        assert!(
-            study["body"]["findings"][1]["claim"]
-                .as_str()
-                .unwrap()
-                .contains("0 vector layers")
-        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1968,17 +1675,6 @@ mod tests {
             refresh(&root, &scene, &pack).unwrap();
             let svg = fs::read_to_string(root.join(GENERATED_DIR).join(STYLESCAPE_FILE)).unwrap();
             roxmltree::Document::parse(&svg).unwrap();
-            let study: serde_json::Value = serde_json::from_str(
-                &fs::read_to_string(root.join(GENERATED_DIR).join(STUDY_FILE)).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(study["provider"], "gemini");
-            assert!(
-                study["body"]["findings"][2]["evidence"]
-                    .as_str()
-                    .unwrap()
-                    .contains("risograph")
-            );
             let _ = fs::remove_dir_all(&root);
         }
     }

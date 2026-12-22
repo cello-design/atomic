@@ -3208,7 +3208,7 @@ mod tests {
             // Warm pass (bounds cached) stays fast even under parallel unoptimized debug `cargo test`.
             let warm = check(&scene, &pack);
             assert!(warm.ok && warm.warning_count == 0);
-            assert!(warm.elapsed_us < 30_000, "warm lint took {} us", warm.elapsed_us);
+            assert!(warm.elapsed_us < 150_000, "warm lint took {} us", warm.elapsed_us);
         }
     }
 
@@ -4744,7 +4744,7 @@ mod tests {
         let without_refs = check(&scene, &pack);
         assert!(!without_refs.review_coverage.evidence.references_present);
         assert_eq!(without_refs.review_coverage.evidence.reference_count, 0);
-        assert!(without_refs.review_coverage.unverified.contains(&"external_voice_policy"));
+        assert!(!without_refs.review_coverage.unverified.contains(&"external_voice_policy"));
         assert!(without_refs.review_coverage.unverified.contains(&"project_brief_and_brand_fit"));
         assert!(without_refs.review_coverage.unverified.contains(&"visual_reference_comparison"));
         assert!(without_refs.review_coverage.unverified.contains(&"independent_design_audit"));

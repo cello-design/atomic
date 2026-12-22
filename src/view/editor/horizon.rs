@@ -122,7 +122,7 @@ fn single_artwork(e: &Editor) -> Option<Id> {
         .map(|_| id)
 }
 
-pub(super) fn toggle_light(s: &mut State) {
+pub(in crate::view) fn toggle_light(s: &mut State) {
     let Some(id) = single_artwork(&s.editor) else {
         s.status = "Select a single artwork layer to aim its light".into();
         s.tone = Tone::Quiet;
@@ -179,8 +179,10 @@ pub(super) fn nudge_light(s: &mut State, delta_deg: f64) {
     }
 }
 
-pub(super) fn audition_finish(s: &mut State, finish: Finish) {
+pub(in crate::view) fn audition_finish(s: &mut State, finish: Finish) {
     let Some(id) = single_artwork(&s.editor) else {
+        s.status = "Select a single artwork layer to try a finish".into();
+        s.tone = Tone::Quiet;
         return;
     };
     if let Rehearsal::Recording {
@@ -248,7 +250,7 @@ fn build_moments(samples: &VecDeque<Moment>, fallback_node: &Node) -> Vec<Moment
         .collect()
 }
 
-pub(super) fn toggle_rehearsal(s: &mut State, tx: &mut Tx) {
+pub(in crate::view) fn toggle_rehearsal(s: &mut State, tx: &mut Tx) {
     match std::mem::take(&mut s.editor.nav.horizon.rehearsal) {
         Rehearsal::Off => {
             let Some(id) = single_artwork(&s.editor) else {

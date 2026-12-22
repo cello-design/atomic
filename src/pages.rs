@@ -8,7 +8,7 @@
 //! - `pages.json` is written atomically only when a project has >1 page or custom page metadata;
 //!   single-page projects work identically without requiring `pages.json`.
 
-use crate::pack::atomic_write;
+use crate::pack::{SaveLock, atomic_write};
 use crate::scene::{Node, Scene};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -118,19 +118,13 @@ pub(crate) fn set_page_group(
     page_ref: &str,
     group: Option<String>,
 ) -> Result<PageManifest, String> {
-    let mut manifest = load_manifest(root);
-    let meta = find_meta(&manifest, page_ref)?;
     let normalized = group
         .map(|g| g.trim().to_owned())
         .filter(|g| !g.is_empty());
-    let slot = manifest
-        .pages
-        .iter_mut()
-        .find(|p| p.id == meta.id)
-        .ok_or("Page vanished from manifest")?;
-    slot.group = normalized;
-    save_manifest(root, &manifest)?;
-    Ok(manifest)
+    update_manifest(root, |manifest| {
+        page_slot(manifest, page_ref)?.group = normalized;
+        Ok(manifest.clone())
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -191,8 +185,24 @@ impl PageManifest {
     pub fn page_path(&self, project_dir: &Path, id: &str) -> Option<PathBuf> {
         let meta = self.find(id)?;
         validate_page_file(&meta.file).ok()?;
-        Some(project_dir.join(&meta.file))
+        let path = project_dir.join(&meta.file);
+        reject_links_inside(project_dir, &path).ok()?;
+        Some(path)
     }
+}
+
+/// Errors when anything between `project_dir` and `path` is a link, so a page file can't lead out
+/// of the project. The project folder itself may be reached through a link.
+pub(crate) fn reject_links_inside(project_dir: &Path, path: &Path) -> Result<(), String> {
+    let rel = path.strip_prefix(project_dir).map_err(|e| e.to_string())?;
+    let mut cur = project_dir.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!("{} is a link. Replace it with a real folder or file", cur.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Validates that a page file path is strictly `"atomic.json"` or `"pages/<safe>.json"` with no traversal.
@@ -222,7 +232,7 @@ pub fn validate_page_file(rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_windows_reserved_stem(stem: &str) -> bool {
+pub(crate) fn is_windows_reserved_stem(stem: &str) -> bool {
     matches!(
         stem,
         "con"
@@ -286,26 +296,41 @@ pub fn project_root_for(file: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Loads `<project_dir>/pages.json` if present; otherwise returns the default single-page manifest.
+/// [`read_manifest`] for callers that only look: a file that can't be read counts as one page.
+/// Never write what this returns.
 pub fn load_manifest(project_dir: &Path) -> PageManifest {
+    read_manifest(project_dir).unwrap_or_default()
+}
+
+/// Reads `<project_dir>/pages.json`. Only a missing file means a single-page project; anything
+/// that can't be read in full is an error, so no caller mistakes it for an empty list.
+pub fn read_manifest(project_dir: &Path) -> Result<PageManifest, String> {
     let path = project_dir.join(MANIFEST_FILE);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return PageManifest::default();
+    let bad = |why: String| {
+        format!("The page list can't be read, so Atomic left it as it is. Fix {}, then try again. ({why})", path.display())
     };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BYTES
-    {
-        return PageManifest::default();
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PageManifest::default()),
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    if !meta.file_type().is_file() {
+        return Err(bad("it is not a regular file".into()));
     }
-    let Ok(bytes) = fs::read(&path) else {
-        return PageManifest::default();
-    };
-    let Ok(mut manifest) = serde_json::from_slice::<PageManifest>(&bytes) else {
-        return PageManifest::default();
-    };
-    manifest
-        .pages
-        .retain(|p| !p.id.trim().is_empty() && !p.name.trim().is_empty() && validate_page_file(&p.file).is_ok());
-    manifest.pages.truncate(MAX_PAGES);
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(bad(format!("it is over {} KB", MAX_MANIFEST_BYTES / 1024)));
+    }
+    let bytes = fs::read(&path).map_err(|e| bad(e.to_string()))?;
+    let mut manifest: PageManifest = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    if manifest.version > default_version() {
+        return Err(bad("it comes from a newer Atomic".into()));
+    }
+    for p in &manifest.pages {
+        validate_page_file(&p.file).map_err(&bad)?;
+        if p.id.trim().is_empty() || p.name.trim().is_empty() {
+            return Err(bad("a page has no id or name".into()));
+        }
+    }
     if !manifest.pages.iter().any(|p| p.file == "atomic.json") {
         manifest.pages.insert(
             0,
@@ -321,16 +346,128 @@ pub fn load_manifest(project_dir: &Path) -> PageManifest {
     if !manifest.pages.iter().any(|p| p.id == manifest.active) {
         manifest.active = manifest.pages[0].id.clone();
     }
-    manifest
+    Ok(manifest)
 }
 
-pub fn save_manifest(project_dir: &Path, manifest: &PageManifest) -> Result<(), String> {
-    let path = project_dir.join(MANIFEST_FILE);
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("Refusing to write pages.json through symlink".into());
-    }
+/// Writes `pages.json`, unless the file already there can't be read.
+fn save_manifest(project_dir: &Path, manifest: &PageManifest) -> Result<(), String> {
+    read_manifest(project_dir)?;
     let bytes = serde_json::to_vec_pretty(manifest).map_err(|e| e.to_string())?;
-    atomic_write(&path, &bytes).map_err(|e| e.to_string())
+    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("The page list is too large. Use shorter page names or remove a page.".into());
+    }
+    atomic_write(&project_dir.join(MANIFEST_FILE), &bytes).map_err(|e| e.to_string())
+}
+
+/// One writer of `pages.json` at a time. Not the project's save lock, which some callers hold.
+pub(crate) fn lock_manifest(project_dir: &Path) -> Result<SaveLock, String> {
+    SaveLock::acquire(
+        &project_dir.join(".atomic-history/pages-lock"),
+        "Another window is changing the pages. Try again.",
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn hold_list(project_dir: &Path) -> SaveLock {
+    lock_manifest(project_dir).unwrap()
+}
+
+/// Changes the page list as it is on disk right now, so pages another window added stay.
+pub fn update_manifest<T>(
+    project_dir: &Path,
+    change: impl FnOnce(&mut PageManifest) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = lock_manifest(project_dir)?;
+    let mut manifest = read_manifest(project_dir)?;
+    let out = change(&mut manifest)?;
+    save_manifest(project_dir, &manifest)?;
+    Ok(out)
+}
+
+/// Merges two page lists that both started from `base`, page by page. True when both sides changed
+/// the same page and mine stayed. Which page is open is mine alone.
+pub(crate) fn merge_manifests(base: &PageManifest, mine: &PageManifest, theirs: &PageManifest) -> (PageManifest, bool) {
+    let (pages, clash) = crate::reconcile::merge_items(&base.pages, &mine.pages, &theirs.pages, |p| &p.id);
+    let active = if pages.iter().any(|p| p.id == mine.active) { mine.active.clone() } else { default_main_id() };
+    (PageManifest { version: mine.version.max(theirs.version), active, pages }, clash)
+}
+
+enum Remember {
+    Active(PathBuf, String),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// Records which page is open without making the window wait for the disk. Only the newest page
+/// of a project is written, and the list itself belongs to whoever changed it last.
+pub fn remember_active(project_dir: &Path, id: &str) {
+    send_remember(Remember::Active(project_dir.to_path_buf(), id.to_owned()));
+}
+
+/// Waits for [`remember_active`], so closing right after a switch opens the same page next time.
+pub fn finish_remembering() {
+    let (done, wait) = std::sync::mpsc::channel();
+    send_remember(Remember::Flush(done));
+    let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+}
+
+fn send_remember(message: Remember) {
+    use std::sync::{Mutex, OnceLock, mpsc};
+    static WRITER: OnceLock<Mutex<mpsc::Sender<Remember>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Remember>();
+        std::thread::spawn(move || {
+            while let Ok(first) = rx.recv() {
+                let mut newest = std::collections::BTreeMap::new();
+                let mut waiting = Vec::new();
+                for message in std::iter::once(first).chain(rx.try_iter()) {
+                    match message {
+                        Remember::Active(dir, id) => {
+                            newest.insert(dir, id);
+                        }
+                        Remember::Flush(done) => waiting.push(done),
+                    }
+                }
+                for (dir, id) in newest {
+                    let _ = update_manifest(&dir, |list| {
+                        // The page can be gone by now.
+                        if list.pages.iter().any(|p| p.id == id) {
+                            list.active = id;
+                        }
+                        Ok(())
+                    });
+                }
+                for done in waiting {
+                    let _ = done.send(());
+                }
+            }
+        });
+        Mutex::new(tx)
+    });
+    if let Ok(writer) = writer.lock() {
+        let _ = writer.send(message);
+    }
+}
+
+fn page_slot<'a>(manifest: &'a mut PageManifest, page: &str) -> Result<&'a mut PageMeta, String> {
+    let id = find_meta(manifest, page)?.id;
+    manifest
+        .pages
+        .iter_mut()
+        .find(|p| p.id == id)
+        .ok_or_else(|| "Page vanished from manifest".to_string())
+}
+
+/// Lists a page whose file is about to be written. Fails when another writer took the name first.
+pub fn register_page(project_dir: &Path, meta: PageMeta) -> Result<(), String> {
+    update_manifest(project_dir, |manifest| {
+        if manifest.pages.iter().any(|p| p.id == meta.id || p.file == meta.file)
+            || project_dir.join(&meta.file).exists()
+        {
+            return Err(format!("Page '{}' was just added by another window. Try again.", meta.name));
+        }
+        manifest.pages.push(meta);
+        Ok(())
+    })
 }
 
 /// Creates a new page file under `<project_dir>/pages/<slug>.json`, registers it in `pages.json`,
@@ -413,6 +550,12 @@ pub fn create_page_with_scene(
     scene: Option<Scene>,
 ) -> Result<(PageMeta, PathBuf), String> {
     let clean_name = name.trim();
+    let _lock = lock_manifest(project_dir)?;
+    // The caller's list may be older than the one on disk.
+    let active = std::mem::replace(manifest, read_manifest(project_dir)?).active;
+    if manifest.pages.iter().any(|p| p.id == active) {
+        manifest.active = active;
+    }
     let (slug, rel) = allocate_page_slot(project_dir, manifest, clean_name)?;
     let mut scene = scene.unwrap_or_else(|| seed_scene(project_dir, kind, project_id));
     let pid = project_id.trim();
@@ -536,8 +679,10 @@ fn find_meta(manifest: &PageManifest, page: &str) -> Result<PageMeta, String> {
 pub fn read_page_scene(project_dir: &Path, meta: &PageMeta) -> Result<Scene, String> {
     validate_page_file(&meta.file)?;
     let path = project_dir.join(&meta.file);
+    reject_links_inside(project_dir, &path)?;
     let mut scene = if path.is_file() {
-        let raw = fs::read(&path).map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
+        let raw = crate::encoding::read_limited(&path, crate::encoding::MAX_SCENE_BYTES)
+            .map_err(|e| format!("Failed reading {}: {e}", path.display()))?;
         let sc: Scene = serde_json::from_slice(&raw)
             .map_err(|e| format!("Invalid page scene {}: {e}", meta.file))?;
         sc.validate()?;
@@ -560,7 +705,7 @@ pub fn project_id_of(project_dir: &Path) -> Option<String> {
         #[serde(rename = "projectId")]
         project_id: String,
     }
-    let raw = fs::read(project_dir.join("atomic.json")).ok()?;
+    let raw = crate::encoding::read_limited(&project_dir.join("atomic.json"), crate::encoding::MAX_SCENE_BYTES).ok()?;
     serde_json::from_slice::<IdOnly>(&raw).ok().map(|v| v.project_id)
 }
 
@@ -589,9 +734,9 @@ fn ensure_name_free(manifest: &PageManifest, name: &str, except_id: Option<&str>
 }
 
 /// Lists pages in manifest order with frame and layer counts.
-pub fn list_pages(project_dir: &Path) -> Vec<PageSummary> {
-    let manifest = load_manifest(project_dir);
-    manifest
+pub fn list_pages(project_dir: &Path) -> Result<Vec<PageSummary>, String> {
+    let manifest = read_manifest(project_dir)?;
+    Ok(manifest
         .pages
         .iter()
         .map(|meta| {
@@ -617,39 +762,43 @@ pub fn list_pages(project_dir: &Path) -> Vec<PageSummary> {
                 effective_group: effective_page_group(meta).to_owned(),
             }
         })
-        .collect()
+        .collect())
 }
 
 /// Changes a page's display name in `pages.json` (the file and id stay put).
 pub fn rename_page(project_dir: &Path, page: &str, name: &str) -> Result<PageMeta, String> {
-    let mut manifest = load_manifest(project_dir);
-    let meta = find_meta(&manifest, page)?;
-    ensure_name_free(&manifest, name, Some(&meta.id))?;
-    let slot = manifest
-        .pages
-        .iter_mut()
-        .find(|p| p.id == meta.id)
-        .ok_or("Page vanished from manifest")?;
-    slot.name = name.trim().to_owned();
-    let out = slot.clone();
-    save_manifest(project_dir, &manifest)?;
-    Ok(out)
+    update_manifest(project_dir, |manifest| {
+        let meta = find_meta(manifest, page)?;
+        ensure_name_free(manifest, name, Some(&meta.id))?;
+        let slot = page_slot(manifest, &meta.id)?;
+        slot.name = name.trim().to_owned();
+        Ok(slot.clone())
+    })
+}
+
+/// Changes what a page is for (`pages.json` only).
+pub fn set_page_kind(project_dir: &Path, page: &str, kind: PageKind) -> Result<PageMeta, String> {
+    update_manifest(project_dir, |manifest| {
+        let slot = page_slot(manifest, page)?;
+        slot.kind = kind;
+        Ok(slot.clone())
+    })
 }
 
 /// Moves a page to `index` (clamped) in `pages.json` and returns the new order.
 pub fn reorder_page(project_dir: &Path, page: &str, index: usize) -> Result<Vec<PageMeta>, String> {
-    let mut manifest = load_manifest(project_dir);
-    let meta = find_meta(&manifest, page)?;
-    let from = manifest
-        .pages
-        .iter()
-        .position(|p| p.id == meta.id)
-        .ok_or("Page vanished from manifest")?;
-    let item = manifest.pages.remove(from);
-    let to = index.min(manifest.pages.len());
-    manifest.pages.insert(to, item);
-    save_manifest(project_dir, &manifest)?;
-    Ok(manifest.pages)
+    update_manifest(project_dir, |manifest| {
+        let meta = find_meta(manifest, page)?;
+        let from = manifest
+            .pages
+            .iter()
+            .position(|p| p.id == meta.id)
+            .ok_or("Page vanished from manifest")?;
+        let item = manifest.pages.remove(from);
+        let to = index.min(manifest.pages.len());
+        manifest.pages.insert(to, item);
+        Ok(manifest.pages.clone())
+    })
 }
 
 /// Gives every node a fresh uid and every group a fresh id, remapping motion targets, so a
@@ -683,7 +832,7 @@ pub fn refresh_identities(scene: &mut Scene) {
 
 /// Clones a page onto a new page named `name` (fresh node identities).
 pub fn duplicate_page(project_dir: &Path, page: &str, name: Option<&str>) -> Result<PageMeta, String> {
-    let mut manifest = load_manifest(project_dir);
+    let mut manifest = read_manifest(project_dir)?;
     let meta = find_meta(&manifest, page)?;
     let new_name = name
         .map(str::trim)
@@ -698,10 +847,19 @@ pub fn duplicate_page(project_dir: &Path, page: &str, name: Option<&str>) -> Res
     Ok(out)
 }
 
+/// A page id as part of a file name. Ids come from pages.json, which anyone can edit.
+fn file_safe_id(id: &str) -> String {
+    id.chars()
+        .take(64)
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect()
+}
+
 /// Deletes a non-main page: drops it from `pages.json`, keeps a recovery copy under
 /// `.atomic-history/deleted-pages/`, then removes its file. Main can't be deleted.
 pub fn delete_page(project_dir: &Path, page: &str) -> Result<PageMeta, String> {
-    let mut manifest = load_manifest(project_dir);
+    let _lock = lock_manifest(project_dir)?;
+    let mut manifest = read_manifest(project_dir)?;
     let meta = find_meta(&manifest, page)?;
     if is_main_meta(&meta) {
         return Err(
@@ -713,18 +871,23 @@ pub fn delete_page(project_dir: &Path, page: &str) -> Result<PageMeta, String> {
         return Err("Refusing to delete the last remaining page".into());
     }
     let abs = project_dir.join(&meta.file);
-    if fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("Refusing to delete page file through symlink".into());
-    }
-    if let Ok(bytes) = fs::read(&abs) {
+    reject_links_inside(project_dir, &abs)?;
+    // Only a file that is already gone has nothing to back up.
+    let bytes = match fs::read(&abs) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Page not deleted. Atomic can't read it to keep a recovery copy: {e}")),
+    };
+    if let Some(bytes) = bytes {
         let backup = project_dir
             .join(".atomic-history")
             .join("deleted-pages")
-            .join(format!("{}-{}.json", crate::encoding::history_key(), meta.id));
+            .join(format!("{}-{}.json", crate::encoding::history_key(), file_safe_id(&meta.id)));
+        reject_links_inside(project_dir, &backup)?;
         if let Some(parent) = backup.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Cannot create recovery folder: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("Page not deleted. Cannot create the recovery folder: {e}"))?;
         }
-        atomic_write(&backup, &bytes).map_err(|e| format!("Cannot write recovery copy: {e}"))?;
+        atomic_write(&backup, &bytes).map_err(|e| format!("Page not deleted. Cannot write its recovery copy: {e}"))?;
     }
     manifest.pages.retain(|p| p.id != meta.id);
     if manifest.active == meta.id {
@@ -775,6 +938,7 @@ fn copy_assets(from_root: &Path, to_root: &Path, rels: &[String]) -> Result<Vec<
         if dst.exists() {
             continue;
         }
+        reject_links_inside(to_root, &dst)?;
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("Cannot create asset folder: {e}"))?;
         }
@@ -854,7 +1018,7 @@ pub fn move_page(
 ) -> Result<TransferReport, String> {
     require_project(from_root)?;
     require_project(to_root)?;
-    let src_manifest = load_manifest(from_root);
+    let src_manifest = read_manifest(from_root)?;
     let meta = find_meta(&src_manifest, page)?;
     if remove_source && is_main_meta(&meta) {
         return Err("Cannot remove the main page from its project; pass removeSource:false to copy it".into());
@@ -889,7 +1053,7 @@ pub fn import_pass(
     require_project(to_root)?;
     let kind = match (kind, source) {
         (Some(k), _) => k,
-        (None, PassSource::Page(p)) => find_meta(&load_manifest(from_root), p)?.kind,
+        (None, PassSource::Page(p)) => find_meta(&read_manifest(from_root)?, p)?.kind,
         (None, PassSource::Branch(_)) => PageKind::Canvas,
     };
     import_scene(from_root, source, to_root, as_page, kind, true)
@@ -910,12 +1074,12 @@ fn import_scene(
     kind: PageKind,
     fresh_identities: bool,
 ) -> Result<TransferReport, String> {
-    let mut to_manifest = load_manifest(to_root);
+    let mut to_manifest = read_manifest(to_root)?;
     ensure_name_free(&to_manifest, as_page, None)?;
     let src_main = read_page_scene(from_root, &PageManifest::default().pages[0]).ok();
     let (mut scene, src_style) = match source {
         PassSource::Page(p) => {
-            let meta = find_meta(&load_manifest(from_root), p)?;
+            let meta = find_meta(&read_manifest(from_root)?, p)?;
             (read_page_scene(from_root, &meta)?, load_style(from_root)?)
         }
         PassSource::Branch(b) => {
@@ -1048,7 +1212,7 @@ pub fn synthesize(
     if !gap.is_finite() || gap < 0.0 {
         return Err("gap must be a finite number >= 0".into());
     }
-    let mut manifest = load_manifest(project_dir);
+    let mut manifest = read_manifest(project_dir)?;
     let existing = manifest.find(target_page).cloned();
     let pid = project_id_of(project_dir).unwrap_or_default();
     let mut target = match existing.as_ref() {
@@ -1147,16 +1311,14 @@ pub fn synthesize(
     target.validate()?;
 
     let meta = match existing {
-        Some(meta) => {
+        Some(mut meta) => {
             write_page_scene(project_dir, &meta.file, &target)?;
             if let Some(k) = kind
                 && k != meta.kind
-                && let Some(slot) = manifest.pages.iter_mut().find(|p| p.id == meta.id)
             {
-                slot.kind = k;
-                save_manifest(project_dir, &manifest)?;
+                meta = set_page_kind(project_dir, &meta.id, k)?;
             }
-            manifest.find(&meta.id).cloned().unwrap_or(meta)
+            meta
         }
         None => {
             let k = kind.unwrap_or_default();
@@ -1170,6 +1332,142 @@ pub fn synthesize(
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn page_ids_and_links_stay_inside_the_project() {
+        let base = std::env::temp_dir().join(format!("atomic-pages-guard-{}", uuid::Uuid::new_v4().simple()));
+        let project = base.join("a/b/project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("atomic.json"), serde_json::to_vec(&Scene::default()).unwrap()).unwrap();
+        let mut manifest = load_manifest(&project);
+        create_page(&project, &mut manifest, "Extra", PageKind::Canvas, "").unwrap();
+
+        // A crafted id used to climb out of the recovery folder.
+        manifest.pages[1].id = "x/../../../../../escaped".into();
+        save_manifest(&project, &manifest).unwrap();
+        delete_page(&project, "Extra").unwrap();
+        let mut outside = vec![base.clone()];
+        while let Some(dir) = outside.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                assert!(path.starts_with(&project) || project.starts_with(&path), "wrote {}", path.display());
+                if path.is_dir() && path != project {
+                    outside.push(path);
+                }
+            }
+        }
+        let kept = fs::read_dir(project.join(".atomic-history/deleted-pages")).unwrap().count();
+        assert_eq!(kept, 1, "the recovery copy stays in the project");
+
+        #[cfg(unix)]
+        {
+            let elsewhere = base.join("a/elsewhere");
+            fs::create_dir_all(&elsewhere).unwrap();
+            let victim = elsewhere.join("victim.json");
+            fs::write(&victim, serde_json::to_vec(&Scene::default()).unwrap()).unwrap();
+            fs::remove_dir_all(project.join("pages")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, project.join("pages")).unwrap();
+            let mut manifest = load_manifest(&project);
+            manifest.pages.push(PageMeta {
+                id: "victim".into(), name: "Victim".into(), kind: PageKind::Canvas,
+                file: "pages/victim.json".into(), group: None,
+            });
+            save_manifest(&project, &manifest).unwrap();
+            assert!(delete_page(&project, "victim").is_err());
+            assert!(victim.is_file(), "a file outside the project must stay");
+            assert!(manifest.page_path(&project, "victim").is_none());
+            assert!(read_page_scene(&project, &manifest.pages[1]).is_err());
+        }
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_page_list_that_cannot_be_read_is_an_error_and_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("atomic-bad-pages-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        create_page(&dir, &mut PageManifest::default(), "Deck", PageKind::Deck, "").unwrap();
+        let path = dir.join(MANIFEST_FILE);
+        let good = fs::read_to_string(&path).unwrap();
+        let long = format!("{good}{}", " ".repeat(MAX_MANIFEST_BYTES as usize));
+        for bad in [
+            format!("<<<<<<< HEAD\n{good}"),
+            long,
+            good.replace("\"deck\",\n      \"file", "\"hologram\",\n      \"file"),
+            good.replace("\"version\": 1", "\"version\": 2"),
+            good.replace("pages/deck.json", "pages/deep/deck.json"),
+        ] {
+            assert_ne!(bad, good);
+            fs::write(&path, &bad).unwrap();
+            let mut stale = PageManifest::default();
+            assert!(create_page(&dir, &mut stale, "Third", PageKind::Canvas, "").is_err());
+            assert!(rename_page(&dir, "main", "Home").is_err());
+            assert!(reorder_page(&dir, "main", 0).is_err());
+            assert!(set_page_group(&dir, "main", Some("A".into())).is_err());
+            assert!(delete_page(&dir, "deck").is_err());
+            assert!(save_manifest(&dir, &PageManifest::default()).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+            assert!(dir.join("pages/deck.json").is_file() && !dir.join("pages/third.json").exists());
+        }
+        // Repaired: everything works again, with the page still listed.
+        fs::write(&path, &good).unwrap();
+        assert_eq!(rename_page(&dir, "deck", "Launch").unwrap().file, "pages/deck.json");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_page_is_only_deleted_after_its_backup() {
+        let dir = std::env::temp_dir().join(format!("atomic-delete-page-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        create_page(&dir, &mut PageManifest::default(), "Deck", PageKind::Canvas, "").unwrap();
+        let file = dir.join("pages/deck.json");
+        let list = fs::read(dir.join(MANIFEST_FILE)).unwrap();
+        let page = fs::read(&file).unwrap();
+        let kept = dir.join(".atomic-history/deleted-pages");
+
+        // Something in the way of the backup.
+        fs::write(&kept, b"in the way").unwrap();
+        assert!(delete_page(&dir, "deck").unwrap_err().contains("not deleted"));
+        assert_eq!(fs::read(&file).unwrap(), page);
+        assert_eq!(fs::read(dir.join(MANIFEST_FILE)).unwrap(), list);
+        fs::remove_file(&kept).unwrap();
+
+        // A page that can't be read: a folder in its place fails the same way on every system.
+        fs::rename(&file, dir.join("aside.json")).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(delete_page(&dir, "deck").unwrap_err().contains("not deleted"));
+        assert_eq!(fs::read(dir.join(MANIFEST_FILE)).unwrap(), list);
+        fs::remove_dir(&file).unwrap();
+        fs::rename(dir.join("aside.json"), &file).unwrap();
+
+        delete_page(&dir, "deck").unwrap();
+        assert!(!file.exists());
+        let copy = fs::read_dir(&kept).unwrap().flatten().next().unwrap();
+        assert_eq!(fs::read(copy.path()).unwrap(), page);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn windows_that_add_pages_at_once_keep_every_page() {
+        let dir = std::env::temp_dir().join(format!("atomic-two-pages-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        // Each window starts from the list it loaded before the others wrote.
+        std::thread::scope(|scope| {
+            for name in ["One", "Two", "Same", "Same"] {
+                let dir = &dir;
+                scope.spawn(move || {
+                    create_page(dir, &mut PageManifest::default(), name, PageKind::Canvas, "").unwrap();
+                });
+            }
+        });
+        let list = load_manifest(&dir);
+        let mut ids: Vec<_> = list.pages.iter().map(|p| p.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["main", "one", "same", "same-2", "two"]);
+        assert!(list.pages[1..].iter().all(|p| dir.join(&p.file).is_file()));
+        let taken = list.find("one").unwrap().clone();
+        assert!(register_page(&dir, taken).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pages_manifest_creates_switches_and_rejects_traversal() {
@@ -1255,7 +1553,7 @@ mod tests {
         assert_eq!(rename_page(&dir, "deck", "Launch Deck").unwrap().id, "deck");
         let order = reorder_page(&dir, "guide", 0).unwrap();
         assert_eq!(order.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["guide", "main", "deck"]);
-        let list = list_pages(&dir);
+        let list = list_pages(&dir).unwrap();
         assert_eq!(list.len(), 3);
         assert!(list.iter().any(|p| p.is_main && p.frame_count == 1));
         assert!(delete_page(&dir, "main").is_err());
@@ -1374,7 +1672,7 @@ mod tests {
         assert_eq!(updated.find("main").unwrap().group.as_deref(), Some("Core Flows"));
         let reloaded = load_manifest(&dir);
         assert_eq!(reloaded.find("main").unwrap().group.as_deref(), Some("Core Flows"));
-        let summaries = list_pages(&dir);
+        let summaries = list_pages(&dir).unwrap();
         let main_sum = summaries.iter().find(|p| p.id == "main").unwrap();
         assert_eq!(main_sum.group.as_deref(), Some("Core Flows"));
         assert_eq!(main_sum.effective_group, "Core Flows");

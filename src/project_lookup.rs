@@ -666,6 +666,31 @@ pub(crate) fn find_duplicate_project_candidates(
     matches
 }
 
+#[cfg(test)]
+impl ProjectCandidate {
+    pub(crate) fn for_test(project_id: &str) -> Self {
+        Self {
+            project_id: project_id.into(),
+            name: "Name".into(),
+            folder_name: "name".into(),
+            project: "/p".into(),
+            file: "/p/atomic.json".into(),
+            source: CandidateSource::Recent,
+            score: 1,
+            match_strength: MatchStrength::StrongName,
+            reasons: vec![],
+            pages: vec![],
+            board_sections: vec![],
+            frames: vec![],
+            threads: vec![],
+            provider: None,
+            summary: None,
+            suggested_next: NextChoice { action: String::new(), tool: String::new(), summary: String::new(), args: Value::Null },
+            alternatives: vec![],
+        }
+    }
+}
+
 /// Builds actionable, structured reuse choices for a duplicate-project interception payload.
 ///
 /// When multiple distinct projects match (e.g. duplicated display names), never picks one
@@ -682,7 +707,7 @@ pub(crate) fn duplicate_guard_choices(
     if candidates.len() > 1 {
         for cand in candidates.iter().take(4) {
             let id_hint = if !cand.project_id.is_empty() {
-                format!("projectId {}", &cand.project_id[..cand.project_id.len().min(8)])
+                format!("projectId {}", cand.project_id.chars().take(8).collect::<String>())
             } else {
                 cand.folder_name.clone()
             };

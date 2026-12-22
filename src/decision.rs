@@ -590,15 +590,17 @@ pub(crate) fn resolve_keys() -> Keys {
         .as_ref()
         .map_or(crate::recent::DecisionComputeMode::ByoKey, |p| p.decision_mode);
     let prefs_endpoint = prefs.and_then(|p| p.hosted_decision_endpoint);
-    let home = std::env::var_os("HOME")
+    // The second folder is where keys lived before; existing setups keep working.
+    let earlier = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .map(PathBuf::from);
+        .map(|home| PathBuf::from(home).join(".config").join("cello-kit"));
+    let folders: Vec<PathBuf> = crate::recent::app_data_dir().ok().into_iter().chain(earlier).collect();
     resolve_keys_for_mode(
         mode,
         prefs_endpoint.as_deref(),
         &|k| std::env::var(k).ok(),
-        home.as_deref(),
+        &folders,
         &load_sealed_secret,
     )
 }
@@ -608,7 +610,7 @@ pub(crate) fn resolve_keys_for_mode(
     mode: crate::recent::DecisionComputeMode,
     prefs_hosted_endpoint: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
-    home: Option<&Path>,
+    folders: &[PathBuf],
     load_sealed: &dyn Fn(&str) -> Option<Secret>,
 ) -> Keys {
     use crate::recent::{DecisionComputeMode, is_valid_hosted_decision_endpoint};
@@ -635,7 +637,7 @@ pub(crate) fn resolve_keys_for_mode(
             }
         }
         DecisionComputeMode::ByoKey => {
-            let mut keys = resolve_keys_with(env, home);
+            let mut keys = resolve_keys_with(env, folders);
             if let Some(sealed) = load_sealed(SLOT_DECISION_BYO) {
                 keys.decision2 = Some(sealed);
             }
@@ -645,8 +647,8 @@ pub(crate) fn resolve_keys_for_mode(
     }
 }
 
-/// Order per provider: `*_KEY_FILE` env, then `*_API_KEY` env, then `<home>/.config/cello-kit/*.key`.
-pub(crate) fn resolve_keys_with(env: &dyn Fn(&str) -> Option<String>, home: Option<&Path>) -> Keys {
+/// Order per provider: `*_KEY_FILE` env, then `*_API_KEY` env, then `*.key` in each of `folders`.
+pub(crate) fn resolve_keys_with(env: &dyn Fn(&str) -> Option<String>, folders: &[PathBuf]) -> Keys {
     let pick = |file_var: &str, key_var: &str, file_name: &str| -> Option<Secret> {
         if let Some(path) = env(file_var).filter(|v| !v.trim().is_empty())
             && let Some(k) = read_key_file(Path::new(path.trim()))
@@ -658,7 +660,7 @@ pub(crate) fn resolve_keys_with(env: &dyn Fn(&str) -> Option<String>, home: Opti
         {
             return Some(k);
         }
-        home.and_then(|h| read_key_file(&h.join(".config").join("cello-kit").join(file_name)))
+        folders.iter().find_map(|folder| read_key_file(&folder.join(file_name)))
     };
     Keys {
         jev: pick("JEV_KEY_FILE", "JEV_API_KEY", "jev.key"),
@@ -2620,9 +2622,11 @@ mod tests {
     #[test]
     fn keys_resolve_from_file_env_then_home_and_never_print() {
         let dir = std::env::temp_dir().join(format!("atomic-keys-{}", uuid::Uuid::new_v4().simple()));
-        let cfg = dir.join(".config").join("cello-kit");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(cfg.join("jev.key"), format!("{FAKE_JEV}\n")).unwrap();
+        let (own, earlier) = (dir.join("own"), dir.join("earlier"));
+        let folders = [own.clone(), earlier.clone()];
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(earlier.join("jev.key"), format!("{FAKE_JEV}\n")).unwrap();
         let file = dir.join("gem.key");
         std::fs::write(&file, FAKE_GEMINI).unwrap();
         let file_s = file.display().to_string();
@@ -2631,14 +2635,17 @@ mod tests {
             "GEMINI_API_KEY" => Some("ignored-because-file-wins".into()),
             _ => None,
         };
-        let k = resolve_keys_with(&env, Some(&dir));
+        let k = resolve_keys_with(&env, &folders);
         assert_eq!(k.decision2.as_ref().map(Secret::expose), Some(FAKE_GEMINI));
         assert_eq!(k.jev.as_ref().map(Secret::expose), Some(FAKE_JEV));
         assert_eq!(k.presence(), json!({ "jev": true, "decision2": true }));
         assert!(!format!("{k:?}").contains(FAKE_JEV));
+        std::fs::write(own.join("jev.key"), "own-folder-key-0123456789").unwrap();
+        let k = resolve_keys_with(&env, &folders);
+        assert_eq!(k.jev.as_ref().map(Secret::expose), Some("own-folder-key-0123456789"));
 
         let env2 = |k: &str| (k == "JEV_API_KEY").then(|| "short".to_owned());
-        let k2 = resolve_keys_with(&env2, None);
+        let k2 = resolve_keys_with(&env2, &[]);
         assert!(k2.jev.is_none() && k2.decision2.is_none(), "too-short key rejected");
         assert!(Secret::parse("has\"quote-in-key").is_none());
         assert!(resolve_keys().decision2.is_none(), "tests never see real keys");
@@ -2814,7 +2821,7 @@ mod tests {
             DecisionComputeMode::Off,
             Some("https://decision.cello.design/v1/decisions"),
             &|_| Some(FAKE_GEMINI.to_owned()),
-            None,
+            &[],
             &|_| Secret::parse(FAKE_GEMINI),
         );
         assert_eq!(off_keys.mode, DecisionComputeMode::Off);
@@ -2863,7 +2870,7 @@ mod tests {
             DecisionComputeMode::Hosted,
             Some("https://decision.cello.design/v1/decisions"),
             &|_| None,
-            None,
+            &[],
             &|_| None,
         );
         let unsigned_err = route_and_evaluate(
@@ -2882,7 +2889,7 @@ mod tests {
             DecisionComputeMode::Hosted,
             Some("https://decision.cello.design/v1/decisions"),
             &|_| None,
-            None,
+            &[],
             &|slot| (slot == SLOT_DECISION_HOSTED).then(|| Secret::parse("hosted_bearer_tok_12345").unwrap()),
         );
         let log = RefCell::new(Vec::new());
@@ -2907,7 +2914,7 @@ mod tests {
             DecisionComputeMode::ByoKey,
             None,
             &|k| (k == "GEMINI_API_KEY").then(|| "env_fallback_key_12345".to_owned()),
-            None,
+            &[],
             &|slot| (slot == SLOT_DECISION_BYO).then(|| Secret::parse(FAKE_GEMINI).unwrap()),
         );
         assert_eq!(byo_sealed.decision2.as_ref().map(Secret::expose), Some(FAKE_GEMINI));

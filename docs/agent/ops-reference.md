@@ -226,7 +226,6 @@ Adds a reference file to the project with a `.source-map.json` sidecar that reco
 | `useBasis` | `design-reference` |
 | `adapter` | `inspicado` |
 | `tags` | `[]` |
-| `taborInboxId` | |
 
 ```json
 { "op": "add_reference", "path": "refs/poster.jpg", "title": "Grid poster", "creator": "Studio Example", "source": "https://example.com/poster", "license": "CC BY 4.0", "tags": ["grid"] }
