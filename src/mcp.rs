@@ -749,11 +749,12 @@ impl Server {
                 {
                     map.remove("voiceCheck");
                 }
-                let structured = classified.to_structured_json(None);
-                let mut content = vec![json!({
-                    "type": "text",
-                    "text": serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
-                })];
+                let mut text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+                // `isError` stays false, as documented, so the refusal has to be the first thing read.
+                if let Some(said) = outcome::refusal(&payload, classified) {
+                    text = format!("{{\"notSaved\":{},\n{}", json!(said), &text[1..]);
+                }
+                let mut content = vec![json!({ "type": "text", "text": text })];
                 if let Some(bytes) = png {
                     content.push(json!({
                         "type": "image",
@@ -761,14 +762,10 @@ impl Server {
                         "data": crate::encoding::base64_encode(&bytes)
                     }));
                 }
-                (
-                    json!({
-                        "content": content,
-                        "isError": false,
-                        "structuredContent": structured,
-                    }),
-                    classified,
-                )
+                // No `structuredContent`: Claude Code shows the model that field alone and drops the
+                // text, so the layer ids, findings and warnings would never be read. The text
+                // carries the same outcome fields.
+                (json!({ "content": content, "isError": false }), classified)
             }
             Err(err) => outcome::error_reply(err),
         }
@@ -10803,6 +10800,12 @@ mod tests {
         );
         assert_eq!(body["strictBlocked"], true);
         assert_eq!(raw["result"]["content"].as_array().unwrap().len(), 1);
+        // The refusal is the first line, and the whole reply is still one JSON object.
+        assert_eq!(raw["result"]["isError"], false);
+        let first = raw["result"]["content"][0]["text"].as_str().unwrap().lines().next().unwrap();
+        assert!(first.starts_with("{\"notSaved\":\"NOT SAVED, nothing was changed. Blocked by strict lint gate"), "{first}");
+        assert!(first.contains("error") && first.contains("contrast"), "{first}");
+        assert!(raw["result"].get("structuredContent").is_none(), "Claude Code would show only that field");
 
         // includePngBase64:false writes outPath without the inline image.
         let out = dir.join("out").join("preview.png");
@@ -12329,8 +12332,8 @@ mod tests {
             serde_json::from_str(imported["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(ipayload["imported"], true);
         assert_eq!(ipayload["committed"], true);
-        assert_eq!(imported["result"]["structuredContent"]["outcome"], "committed");
-        assert_eq!(imported["result"]["structuredContent"]["changed"], true);
+        assert_eq!(ipayload["outcome"], "committed");
+        assert_eq!(ipayload["changed"], true);
         assert_eq!(ipayload["transpiledDirect"], true);
         assert_eq!(ipayload["branch"], "study-kintsugi");
         assert!(ipayload["appliedNode"].is_string());
@@ -15858,7 +15861,7 @@ printf '{"ok":true,"mode":"longform","wordCount":5,"fails":[],"warnings":[],"pol
         assert_eq!(lint_block_body["retryable"], false);
         assert_eq!(lint_block_body["action"], "fix_lint");
         assert_eq!(lint_block_body["suggestedAction"], "fix_lint");
-        assert_eq!(lint_block_res["structuredContent"]["outcome"], "blocked");
+        assert!(lint_block_res.get("structuredContent").is_none());
         assert!(!proj.join("atomic.json").exists());
 
         // 2. atomic_create: dryRun is read_only with changed=false.
@@ -15879,7 +15882,7 @@ printf '{"ok":true,"mode":"longform","wordCount":5,"fails":[],"warnings":[],"pol
         assert_eq!(dry_body["code"], "DRY_RUN");
         assert_eq!(dry_body["changed"], false);
         assert_eq!(dry_body["retryable"], false);
-        assert_eq!(dry_raw["result"]["structuredContent"]["code"], "DRY_RUN");
+        assert!(dry_raw["result"].get("structuredContent").is_none());
 
         // 3. atomic_create: valid commit reports committed + changed=true.
         let (created, _) = call(
@@ -16074,8 +16077,9 @@ printf '{"ok":true,"mode":"longform","wordCount":5,"fails":[],"warnings":[],"pol
         );
         assert_eq!(iso["strictBlocked"], true);
         assert_eq!(iso["errorCode"], "LINT_BLOCKED");
-        assert_eq!(iso_raw["result"]["structuredContent"]["outcome"], "blocked");
-        assert_eq!(iso_raw["result"]["structuredContent"]["suggestedAction"], "fix_lint");
+        assert_eq!(iso["outcome"], "blocked");
+        assert_eq!(iso["suggestedAction"], "fix_lint");
+        assert!(iso_raw["result"].get("structuredContent").is_none());
         assert_eq!(fs::read(&file).unwrap(), before_iso);
 
         // 11. Transient lock contention is the only automatic-retry error class.
@@ -16086,7 +16090,7 @@ printf '{"ok":true,"mode":"longform","wordCount":5,"fails":[],"warnings":[],"pol
         assert_eq!(transient.code, "CONCURRENT_EDIT_CONFLICT");
         assert!(!transient.changed);
         assert!(transient.retryable);
-        assert_eq!(transient.to_structured_json(None)["safeToRetry"], true);
+        assert_eq!(transient.to_structured_json("busy")["safeToRetry"], true);
         assert_eq!(transient.action, "retry_shortly");
         assert_eq!(transient.diagnostic_status(), crate::diagnostics::ToolStatus::Error);
 

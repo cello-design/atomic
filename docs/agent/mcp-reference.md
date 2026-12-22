@@ -4,7 +4,7 @@ Atomic ships a native stdio JSON-RPC 2.0 MCP server with **17 transactional tool
 
 ## Did the edit land?
 
-Read `result.structuredContent` before reporting that work is saved. A tool can finish successfully while a design rule blocks the write. Legacy clients still receive the original text and `isError` flag. Existing fields such as `committed`, `strictBlocked` and `errorCode` remain available.
+Read `outcome` in the reply before reporting that work is saved. A tool can finish successfully while a design rule blocks the write. The reply is one JSON object in `content[0].text`, with the outcome fields next to the layer ids, findings and warnings. A refused write says so first: the text starts with a line `{"notSaved":"NOT SAVED, nothing was changed. …",` and `isError` stays false. Existing fields such as `committed`, `strictBlocked` and `errorCode` remain available. Only a failed call (`isError: true`) also has `structuredContent`, with the same message in `error`.
 
 | Outcome | What to do |
 | --- | --- |
@@ -15,7 +15,7 @@ Read `result.structuredContent` before reporting that work is saved. A tool can 
 | `transient_error` | Check `safeToRetry` and the latest project revision before a bounded retry. |
 | `internal_error` | Check the file state and report the failure. Avoid replaying a write with an uncertain result. |
 
-A conflict keeps the original `retryable: true` because a revised request can succeed after inspection. Only `safeToRetry: true` permits retrying the same request. The structured result carries `outcome`, `code`, `changed`, `retryable` and `suggestedAction`. The original JSON payload can already have an `action` or `changed` field with a tool-specific meaning. Use the structured fields for consistent types. When local diagnostics are enabled, blocked actions count separately from tool errors. Diagnostics record a fixed tool label, a fixed code and elapsed time. They omit paths, prompts and artwork.
+A conflict keeps the original `retryable: true` because a revised request can succeed after inspection. Only `safeToRetry: true` permits retrying the same request. Every reply carries `outcome`, `code`, `changed`, `retryable` and `suggestedAction`. The original JSON payload can already have an `action` or `changed` field with a tool-specific meaning. Use `outcome`, `code` and `suggestedAction` for consistent meaning. When local diagnostics are enabled, blocked actions count separately from tool errors. Diagnostics record a fixed tool label, a fixed code and elapsed time. They omit paths, prompts and artwork.
 
 ## Launch
 ```bash

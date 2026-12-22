@@ -61,8 +61,9 @@ impl ToolOutcome {
         self.retryable && self.outcome == OutcomeKind::TransientError
     }
 
-    pub(crate) fn to_structured_json(self, error: Option<&str>) -> Value {
-        let mut obj = json!({
+    pub(crate) fn to_structured_json(self, error: &str) -> Value {
+        json!({
+            "error": error,
             "outcome": self.outcome.as_str(),
             "code": self.code,
             "changed": self.changed,
@@ -70,11 +71,7 @@ impl ToolOutcome {
             "safeToRetry": self.safe_to_retry(),
             "action": self.action,
             "suggestedAction": self.action,
-        });
-        if let Some(err) = error {
-            obj["error"] = json!(err);
-        }
-        obj
+        })
     }
 }
 
@@ -337,11 +334,33 @@ pub(crate) fn attach_to_payload(payload: &mut Value, classified: ToolOutcome) {
         .or_insert_with(|| json!(classified.action));
 }
 
+/// What to say first when a rule stopped the save, or `None` when nothing was refused.
+pub(crate) fn refusal(payload: &Value, classified: ToolOutcome) -> Option<String> {
+    if classified.outcome != OutcomeKind::Blocked {
+        return None;
+    }
+    let mut said = "NOT SAVED, nothing was changed.".to_owned();
+    if let Some(reason) = payload.get("reason").and_then(Value::as_str) {
+        said = format!("{said} {reason}");
+    }
+    let first = payload["lint"]["findings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| classified.code == "LINT_BLOCKED" && f["severity"] == "error");
+    if let Some(first) = first.and_then(|f| f["message"].as_str()) {
+        let count = payload["lint"]["errorCount"].as_u64().unwrap_or(1);
+        said = format!("{said} {count} error{}, first: {first}", if count == 1 { "" } else { "s" });
+    }
+    Some(said)
+}
+
 /// Build an `isError: true` MCP tool reply that preserves the exact legacy text in
 /// `content[0].text` while exposing the normalized classification in `structuredContent`.
+/// That object repeats the text, since some clients show the model nothing else.
 pub(crate) fn error_reply(err: String) -> (Value, ToolOutcome) {
     let classified = classify_err(&err);
-    let structured = classified.to_structured_json(Some(&err));
+    let structured = classified.to_structured_json(&err);
     let reply = json!({
         "content": [{ "type": "text", "text": err }],
         "isError": true,
