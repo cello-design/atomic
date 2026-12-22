@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "extends": "../series/style.json",
+  "id": "human-readable-ep07",
+  "name": "Human Readable · Ep 07",
+  "palette": {
+    "accent": "#7fd1b9"
+  },
+  "motion": {
+    "curve": "spring",
+    "spring_damping": 18
+  },
+  "scene3d": {
+    "look": "freestyle",
+    "freestyle_stroke_px": 2.25
+  },
+  "guardrails": {
+    "notes": [
+      "No stock B-roll — séance footage only"
+    ]
+  }
+}

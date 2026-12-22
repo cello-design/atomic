@@ -1,0 +1,294 @@
+//! Safe HTML subset import and export for [`TextEdit`](super::TextEdit).
+//!
+//! Supported elements:
+//! - Inline: `<b>`, `<strong>`, `<i>`, `<em>`, `<u>`, `<ins>`, `<s>`, `<del>`, `<strike>`,
+//!   `<a href="...">`, `<code>`, `<font color="...">`, CSS `style` attributes (`font-weight`,
+//!   `font-style`, `text-decoration`, `text-decoration-line`, `color`), `<span data-pill="id">`
+//!   for [`Mark::Pill`], and opt-in `<img src="..." alt="...">` mapping via [`HtmlOptions`].
+//! - Block: `<p>`, `<div>`, `<br>`, `<ul>`, `<ol>`, `<li>`, `<blockquote>`, `<pre>`.
+//! - Stripped with content: `<script>`, `<style>`, `<head>`.
+//! - Unknown tags drop their wrapper and keep their text. Nothing is executed, dangerous link
+//!   schemes (`javascript:`, `vbscript:`, `data:`) are rejected, and active-script image schemes
+//!   (`javascript:`, `vbscript:`) are rejected on export.
+
+use super::Mark;
+
+pub(crate) mod color;
+mod options;
+mod parse;
+mod serialize;
+
+pub use options::{HtmlImage, HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL};
+pub(crate) use color::normalize_hex;
+pub(crate) use parse::parse_html_with;
+pub(crate) use serialize::serialize_html_with;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Bullet,
+    Numbered,
+}
+
+/// Safe URL check for `<a href="...">`: allows `http:`, `https:`, `mailto:` and `tel:`, and
+/// scheme-less URLs. Browsers drop ASCII tabs and newlines anywhere in a URL and leading
+/// controls and spaces, so `java\tscript:` is checked as `javascript:`; anything else with a
+/// scheme (`javascript:`, `data:`, `file:`, app-specific schemes) is rejected.
+fn is_safe_href(url: &str) -> bool {
+    // Max allowed scheme is 6 bytes (`mailto`); a 7-byte stack buffer captures any longer scheme
+    // as a non-match with zero heap allocation.
+    let mut scheme = [0u8; 7];
+    let mut scheme_len = 0usize;
+    let mut saw_any = false;
+    for c in url.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(64) {
+        saw_any = true;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') {
+            if scheme_len < scheme.len() {
+                scheme[scheme_len] = (c as u8).to_ascii_lowercase();
+                scheme_len += 1;
+            }
+        } else if c == ':' {
+            return matches!(&scheme[..scheme_len], b"http" | b"https" | b"mailto" | b"tel");
+        } else {
+            // No scheme: a relative path, `www.example.com` or `#fragment`.
+            return true;
+        }
+    }
+    saw_any
+}
+
+/// Decodes HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&#123;`, `&#x1F600;`).
+pub(crate) fn decode_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        // Entities are short: look for `;` in the next 33 bytes only, so a run of bare `&`s
+        // stays linear.
+        let window = &rest.as_bytes()[..rest.len().min(33)];
+        let Some(semi) = window.iter().position(|&b| b == b';') else {
+            out.push('&');
+            continue;
+        };
+        let entity = &rest[..semi];
+        if entity.is_empty() || entity.contains(char::is_whitespace) {
+            out.push('&');
+            continue;
+        }
+        let decoded = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(dec) = entity.strip_prefix('#') {
+            dec.parse::<u32>().ok().and_then(char::from_u32)
+        } else {
+            match entity {
+                "amp" | "AMP" => Some('&'),
+                "lt" | "LT" => Some('<'),
+                "gt" | "GT" => Some('>'),
+                "quot" | "QUOT" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" | "NBSP" => Some('\u{00a0}'),
+                "copy" => Some('©'),
+                "mdash" => Some('—'),
+                "ndash" => Some('–'),
+                "hellip" => Some('…'),
+                "lsquo" => Some('‘'),
+                "rsquo" => Some('’'),
+                "ldquo" => Some('“'),
+                "rdquo" => Some('”'),
+                "bull" => Some('•'),
+                // Browsers decode these in an `href` too, so `javascript&colon;` is still a scheme.
+                "colon" => Some(':'),
+                "Tab" => Some('\t'),
+                "NewLine" => Some('\n'),
+                _ => None,
+            }
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[semi + 1..];
+        } else {
+            out.push('&');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Safe URL check for `<img src="...">` on export: rejects empty/whitespace-only sources and
+/// active-script schemes (`javascript:`, `vbscript:`, case-insensitive after stripping control
+/// and whitespace characters, matching [`is_safe_href`]), while allowing `https:`, `http:`,
+/// `data:`, `blob:`, `cid:`, relative paths, and app-defined asset schemes.
+fn is_safe_img_src(url: &str) -> bool {
+    // Max rejected scheme is 10 bytes (`javascript`); an 11-byte stack buffer distinguishes longer
+    // schemes without heap allocation.
+    let mut scheme = [0u8; 11];
+    let mut scheme_len = 0usize;
+    let mut saw_any = false;
+    for c in url.chars().filter(|c| !c.is_control() && !c.is_whitespace()).take(64) {
+        saw_any = true;
+        if c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.') {
+            if scheme_len < scheme.len() {
+                scheme[scheme_len] = (c as u8).to_ascii_lowercase();
+                scheme_len += 1;
+            }
+        } else if c == ':' {
+            return !matches!(&scheme[..scheme_len], b"javascript" | b"vbscript");
+        } else {
+            return true;
+        }
+    }
+    saw_any
+}
+
+fn escape_html(s: &str, out: &mut String) {
+    let mut last = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+}
+
+/// Escapes `s` for a double-quoted HTML attribute value: escapes `&`, `<`, `>`, `"`, and `'`,
+/// strips `\0`, and encodes `\t`, `\r`, and `\n` as numeric character references.
+fn escape_html_attr(s: &str, out: &mut String) {
+    let mut last = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            b'\0' => "",
+            b'\t' => "&#9;",
+            b'\r' => "&#13;",
+            b'\n' => "&#10;",
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
+}
+
+/// Extracts an HTML attribute's value from a tag tail (`href="..."`, `style='...'`, `href=foo`).
+fn extract_attr(attrs: &str, name: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':')) {
+            i += 1;
+        }
+        if i == key_start {
+            i += 1;
+            continue;
+        }
+        let key = &attrs[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let v = &attrs[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'>'
+                && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'>'))
+            {
+                i += 1;
+            }
+            &attrs[val_start..i]
+        };
+        if key.eq_ignore_ascii_case(name) {
+            return Some(decode_entities(val));
+        }
+    }
+    None
+}
+
+/// Parses inline CSS `style="..."` for `font-weight`, `font-style`, `text-decoration`, and `color`.
+fn parse_style_marks(style: &str, add: &mut Vec<Mark>, remove: &mut Vec<Mark>) {
+    for decl in style.split(';') {
+        let Some((prop, val)) = decl.split_once(':') else { continue };
+        let prop = prop.trim();
+        let val = val.trim();
+        if prop.eq_ignore_ascii_case("font-weight") {
+            let v = val.split_whitespace().next().unwrap_or("");
+            // Parse a numeric weight once: `400` (common in pasted Docs/Word HTML) reached both arms.
+            let weight = v.parse::<f32>().ok();
+            if v.eq_ignore_ascii_case("bold")
+                || v.eq_ignore_ascii_case("bolder")
+                || weight.is_some_and(|w| w >= 600.0)
+            {
+                add.push(Mark::Bold);
+            } else if v.eq_ignore_ascii_case("normal")
+                || v.eq_ignore_ascii_case("lighter")
+                || weight.is_some_and(|w| w < 600.0)
+            {
+                remove.push(Mark::Bold);
+            }
+        } else if prop.eq_ignore_ascii_case("font-style") {
+            let v = val.split_whitespace().next().unwrap_or("");
+            if v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique") {
+                add.push(Mark::Italic);
+            } else if v.eq_ignore_ascii_case("normal") {
+                remove.push(Mark::Italic);
+            }
+        } else if prop.eq_ignore_ascii_case("text-decoration")
+            || prop.eq_ignore_ascii_case("text-decoration-line")
+        {
+            for tok in val.split_whitespace() {
+                if tok.eq_ignore_ascii_case("underline") {
+                    add.push(Mark::Underline);
+                } else if tok.eq_ignore_ascii_case("line-through") {
+                    add.push(Mark::Strike);
+                } else if tok.eq_ignore_ascii_case("none") {
+                    remove.push(Mark::Underline);
+                    remove.push(Mark::Strike);
+                }
+            }
+        } else if prop.eq_ignore_ascii_case("color")
+            && let Some(hex) = color::parse_css_color(val)
+        {
+            add.push(Mark::Color(hex));
+        }
+    }
+}

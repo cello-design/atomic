@@ -1,0 +1,396 @@
+//! Flowcharts: the parser for `graph`/`flowchart` sources and their drawing on [`crate::layout::draw`].
+
+use std::collections::{HashMap, HashSet};
+
+use rune::Color;
+
+use crate::canvas::parts::Names;
+use crate::canvas::{Canvas, Scene, measure_balanced};
+use crate::layout::draw::{ClusterSpec, Dir, DrawNode, Edge, Head, Line, NodeShape, layered_canvas_with_rect_radius, node_size};
+use crate::error::{ParseFail, Skipped, SourceLine};
+use crate::layout::layered::Spacing;
+use crate::{
+    Cur, DiagramStyle, EdgeStyle, Hover, MAX_DEPTH, NodeStyle, StyleSheet, clean_quoted, keyword,
+    parse_edge_style_props, parse_title_rest, statements,
+};
+
+mod lex;
+
+pub(crate) use lex::{ident, link, shape};
+use lex::{NodeRef, group};
+
+#[derive(Debug)]
+pub(crate) struct Node {
+    pub id: String,
+    pub label: String,
+    pub shape: NodeShape,
+    pub cluster: Option<usize>,
+    pub style: NodeStyle,
+    pub explicit_shape: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct Subgraph {
+    pub id: Option<String>,
+    pub title: String,
+    pub parent: Option<usize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Flowchart {
+    pub title: Option<String>,
+    pub dir: Dir,
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    pub subgraphs: Vec<Subgraph>,
+}
+
+/// `header` is what follows `graph`/`flowchart` on its line; `body` the remaining lines.
+pub(crate) fn parse(header: SourceLine<'_>, body: &[SourceLine<'_>], max_items: usize) -> Result<Flowchart, ParseFail> {
+    let (dir, rest) = header.text.trim_start().split_once(|c: char| c.is_whitespace() || c == ';').unwrap_or((header.text.trim(), ""));
+    // A direction it doesn't know reads top-down.
+    let dir = Dir::parse(dir).unwrap_or(Dir::Down);
+    let mut p = Parser {
+        f: Flowchart { title: None, dir, nodes: Vec::new(), edges: Vec::new(), subgraphs: Vec::new() },
+        ids: HashMap::new(),
+        stack: Vec::new(),
+        styles: StyleSheet::default(),
+        default_edge_style: EdgeStyle::default(),
+        edge_styles: HashMap::new(),
+        edge_ids: HashSet::new(),
+        max_items,
+        limit: None,
+    };
+    let mut skipped = Skipped::default();
+    let head = SourceLine { line: header.line, indent: 0, text: rest };
+    // A statement that doesn't read is skipped; one past the bounds leaves the whole diagram as source.
+    for line in std::iter::once(head).chain(body.iter().copied()) {
+        for stmt in statements(line.text) {
+            if p.statement(stmt).is_none() {
+                if let Some(fail) = p.limit {
+                    return Err(fail);
+                }
+                skipped.record(line.line, stmt);
+            }
+        }
+    }
+    for (id, &idx) in &p.ids {
+        p.f.nodes[idx].style = p.styles.get(id);
+    }
+    for (i, e) in p.f.edges.iter_mut().enumerate() {
+        let mut st = p.default_edge_style;
+        if let Some(&es) = p.edge_styles.get(&i) {
+            st = st.merge(es);
+        }
+        e.style = st;
+    }
+    resolve_subgraph_endpoints(&mut p.f);
+    if p.f.nodes.is_empty() {
+        return Err(skipped.into_no_items());
+    }
+    Ok(p.f)
+}
+
+/// Redirects edges targeting a `subgraph id` placeholder onto that subgraph's first/last member,
+/// which ranks the edge, and marks that end to stop on the subgraph's border. An edge from inside
+/// the subgraph to itself keeps the member.
+fn resolve_subgraph_endpoints(f: &mut Flowchart) {
+    let mut redirects: HashMap<usize, (usize, usize, usize)> = HashMap::new();
+    for (sg_idx, sg) in f.subgraphs.iter().enumerate() {
+        let Some(id) = &sg.id else { continue };
+        let Some(node_idx) = f.nodes.iter().position(|n| &n.id == id && !n.explicit_shape) else { continue };
+        let members: Vec<usize> = (0..f.nodes.len())
+            .filter(|&i| i != node_idx && in_cluster(i, sg_idx, &f.nodes, &f.subgraphs))
+            .collect();
+        if let (Some(&first), Some(&last)) = (members.first(), members.last()) {
+            redirects.insert(node_idx, (first, last, sg_idx));
+        }
+    }
+    if redirects.is_empty() {
+        return;
+    }
+    for e in &mut f.edges {
+        let (from, to) = (e.from, e.to);
+        let inside = |v: usize, sg: usize| match redirects.get(&v) {
+            Some(r) => std::iter::successors(Some(r.2), |&s| f.subgraphs[s].parent).take(f.subgraphs.len() + 1).any(|s| s == sg),
+            None => in_cluster(v, sg, &f.nodes, &f.subgraphs),
+        };
+        if let Some(&(_, last, sg)) = redirects.get(&from) {
+            e.from = last;
+            e.on_cluster[0] = (!inside(to, sg)).then_some(sg);
+        }
+        if let Some(&(first, _, sg)) = redirects.get(&to) {
+            e.to = first;
+            e.on_cluster[1] = (!inside(from, sg)).then_some(sg);
+        }
+    }
+    // A dense mask of the placeholders that go, then one in-place `retain`: no per-node hash
+    // probes and no rebuilding every node through a map keyed by its index.
+    let mut gone = vec![false; f.nodes.len()];
+    for &i in redirects.keys() {
+        gone[i] = true;
+    }
+    let mut remap = vec![0usize; f.nodes.len()];
+    let mut kept = 0;
+    for (slot, &g) in remap.iter_mut().zip(&gone) {
+        if !g {
+            *slot = kept;
+            kept += 1;
+        }
+    }
+    let mut gone = gone.into_iter();
+    f.nodes.retain(|_| !gone.next().unwrap_or(false));
+    for e in &mut f.edges {
+        e.from = remap[e.from];
+        e.to = remap[e.to];
+    }
+}
+
+fn in_cluster(node_idx: usize, target: usize, nodes: &[Node], subgraphs: &[Subgraph]) -> bool {
+    let mut cur = nodes[node_idx].cluster;
+    let mut steps = 0;
+    while let Some(c) = cur {
+        if c == target {
+            return true;
+        }
+        cur = subgraphs[c].parent;
+        steps += 1;
+        if steps > subgraphs.len() {
+            break;
+        }
+    }
+    false
+}
+
+struct Parser {
+    f: Flowchart,
+    ids: HashMap<String, usize>,
+    stack: Vec<usize>,
+    styles: StyleSheet,
+    default_edge_style: EdgeStyle,
+    edge_styles: HashMap<usize, EdgeStyle>,
+    edge_ids: HashSet<String>,
+    max_items: usize,
+    /// Set once the source goes past `max_items` or [`MAX_DEPTH`].
+    limit: Option<ParseFail>,
+}
+
+pub(crate) struct Link {
+    pub id: Option<String>,
+    pub line: Line,
+    pub start: Head,
+    pub end: Head,
+    pub minlen: usize,
+    pub label: Option<String>,
+}
+
+impl Parser {
+    fn budget(&mut self) -> Option<()> {
+        if self.limit.is_none() && self.f.nodes.len() + self.f.edges.len() + self.f.subgraphs.len() >= self.max_items {
+            self.limit = Some(ParseFail::ItemLimit { limit: self.max_items, kind: "items" });
+        }
+        self.limit.is_none().then_some(())
+    }
+
+    fn statement(&mut self, s: &str) -> Option<()> {
+        let word = keyword(s);
+        match word {
+            "subgraph" => {
+                let rest = s["subgraph".len()..].trim();
+                let (sg_id, title) = match rest.find('[') {
+                    Some(i) if rest.ends_with(']') => {
+                        let raw_id = rest[..i].trim();
+                        let id = (!raw_id.is_empty()).then(|| raw_id.to_owned());
+                        (id, clean_quoted(&rest[i + 1..rest.len() - 1]))
+                    }
+                    _ => {
+                        let id = (!rest.starts_with('"') && !rest.contains(char::is_whitespace) && !rest.is_empty()).then(|| rest.to_owned());
+                        (id, clean_quoted(rest))
+                    }
+                };
+                self.budget()?;
+                if self.stack.len() >= MAX_DEPTH {
+                    self.limit = Some(ParseFail::DepthLimit(MAX_DEPTH));
+                    return None;
+                }
+                self.f.subgraphs.push(Subgraph { id: sg_id, title, parent: self.stack.last().copied() });
+                self.stack.push(self.f.subgraphs.len() - 1);
+            }
+            "end" if s == "end" => {
+                self.stack.pop()?;
+            }
+            "title" => {
+                if let Some(t) = parse_title_rest(s) {
+                    self.f.title = Some(t);
+                }
+            }
+            "direction" => {
+                let rest = s["direction".len()..].trim();
+                if self.stack.is_empty() && self.f.edges.is_empty()
+                    && let Some(d) = Dir::parse(rest)
+                {
+                    self.f.dir = d;
+                }
+            }
+            "classDef" => {
+                let _ = self.styles.class_def(&s["classDef".len()..]);
+            }
+            "class" => {
+                let _ = self.styles.assign_classes(&s["class".len()..]);
+            }
+            "style" => {
+                let _ = self.styles.style(&s["style".len()..]);
+            }
+            "linkStyle" => {
+                let rest = s["linkStyle".len()..].trim();
+                if let Some((targets, props)) = rest.split_once(char::is_whitespace) {
+                    let st = parse_edge_style_props(props);
+                    for tok in targets.split(',').map(str::trim) {
+                        if tok == "default" {
+                            self.default_edge_style = self.default_edge_style.merge(st);
+                        } else if let Ok(idx) = tok.parse::<usize>() {
+                            let cur = self.edge_styles.get(&idx).copied().unwrap_or_default();
+                            self.edge_styles.insert(idx, cur.merge(st));
+                        }
+                    }
+                }
+            }
+            "click" | "accTitle" | "accDescr" => {}
+            _ => self.chain(s)?,
+        }
+        Some(())
+    }
+
+    /// `A --> B & C -.-> D`, read whole before anything is added, so a chain that doesn't read
+    /// leaves no stray nodes behind.
+    fn chain(&mut self, s: &str) -> Option<()> {
+        let mut c = Cur::new(s);
+        // `e1@{ animate: true }` sets how a named edge moves, which a still drawing leaves out.
+        if let Some((id, _)) = s.split_once("@{")
+            && self.edge_ids.contains(id.trim())
+        {
+            return Some(());
+        }
+        let mut groups = vec![group(&mut c)?];
+        let mut links = Vec::new();
+        loop {
+            c.skip_ws();
+            if c.done() {
+                break;
+            }
+            links.push(link(&mut c)?);
+            c.skip_ws();
+            groups.push(group(&mut c)?);
+        }
+        let groups: Vec<Vec<usize>> = groups.into_iter().map(|g| g.into_iter().map(|n| self.node(n)).collect()).collect::<Option<_>>()?;
+        self.edge_ids.extend(links.iter().filter_map(|l| l.id.clone()));
+        for (link, pair) in links.iter().zip(groups.windows(2)) {
+            for &from in &pair[0] {
+                for &to in &pair[1] {
+                    self.budget()?;
+                    self.f.edges.push(Edge {
+                        from,
+                        to,
+                        label: link.label.clone(),
+                        line: link.line,
+                        start: link.start,
+                        end: link.end,
+                        minlen: link.minlen,
+                        style: EdgeStyle::default(),
+                        on_cluster: [None; 2],
+                    });
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn node(&mut self, r: NodeRef) -> Option<usize> {
+        let NodeRef { id, shape, class } = r;
+        if let Some(cls) = class {
+            self.styles.add_class(&id, &cls);
+        }
+        let cluster = self.stack.last().copied();
+        let i = match self.ids.get(&id) {
+            Some(&i) => i,
+            None => {
+                self.budget()?;
+                self.f.nodes.push(Node {
+                    label: id.clone(),
+                    id: id.clone(),
+                    shape: NodeShape::Rect,
+                    cluster,
+                    style: NodeStyle::default(),
+                    explicit_shape: false,
+                });
+                self.ids.insert(id, self.f.nodes.len() - 1);
+                self.f.nodes.len() - 1
+            }
+        };
+        let n = &mut self.f.nodes[i];
+        if n.cluster.is_none() {
+            n.cluster = cluster;
+        }
+        if let Some((label, shape)) = shape {
+            if let Some(l) = label {
+                n.label = l;
+            }
+            n.shape = shape;
+            n.explicit_shape = true;
+        }
+        Some(i)
+    }
+}
+
+const CLUSTER_SPACING: f32 = 14.0;
+
+pub(crate) fn draw(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Scene> {
+    draw_canvas(f, paint, hover)?.finish_fit(paint)
+}
+
+/// `f` drawn at full size, before [`Canvas::finish`].
+pub(crate) fn draw_canvas(f: &Flowchart, paint: &DiagramStyle, hover: Option<(Hover, Color)>) -> Option<Canvas> {
+    let geom = paint.flowchart;
+    let nodes: Vec<DrawNode> = f
+        .nodes
+        .iter()
+        .map(|n| {
+            let label = measure_balanced(&n.label, paint.font);
+            let size = if n.shape == NodeShape::Rect {
+                [
+                    (label.size[0] + 2.0 * geom.rect_padding[0]).max(geom.rect_min_size[0]),
+                    (label.size[1] + 2.0 * geom.rect_padding[1]).max(geom.rect_min_size[1]),
+                ]
+            } else {
+                node_size(n.shape, label.size)
+            };
+            DrawNode::Shape { shape: n.shape, size, label, cluster: n.cluster, style: n.style }
+        })
+        .collect();
+    let clusters: Vec<ClusterSpec> = f.subgraphs.iter().map(|s| ClusterSpec { title: s.title.clone(), parent: s.parent }).collect();
+    let names = names(f);
+    let spacing = Spacing { node: geom.node_spacing, rank: geom.rank_spacing, cluster: CLUSTER_SPACING };
+    let mut c = layered_canvas_with_rect_radius(
+        f.dir,
+        &nodes,
+        &names.nodes,
+        &f.edges,
+        &clusters,
+        &spacing,
+        paint,
+        hover,
+        geom.rect_radius,
+    )?;
+    c.names = names;
+    Some(c)
+}
+
+/// Nodes and subgraphs by id, edges by their ends.
+fn names(f: &Flowchart) -> Names {
+    let frames = f.subgraphs.iter().enumerate().map(|(i, s)| s.id.clone().unwrap_or_else(|| format!("#{i}"))).collect();
+    Names::new(f.nodes.iter().map(|n| n.id.clone()).collect(), &f.edges, frames)
+}
+
+#[cfg(test)]
+#[path = "flowchart_tests.rs"]
+mod tests;

@@ -1,0 +1,576 @@
+//! Guarded live hot-patching loop powered by Dioxus CLI (`dx`) and the embedded AST guard.
+
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use crate::CliError;
+use crate::config::ResolvedDevConfig;
+use crate::dev::fingerprint::{clear_manifest_fingerprints, is_manifest_change};
+use crate::dev::mirror::{
+    atomic_write, default_target_dir_for, discover_layout, join_posix, mirror_dir_for,
+    sync_generated_lockfile, sync_mirror, touch_bin_entries,
+};
+use crate::dev::proc::ChildGuard;
+use crate::dev::state::DevStateHandoff;
+use crate::glob;
+use crate::guard::{self, GuardOutcome};
+use crate::watch::{FileCache, Snapshot, diff_snapshots, scan_sources};
+
+struct Joined<'a, T>(&'a [T], &'static str);
+
+impl<T: fmt::Display> fmt::Display for Joined<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, item) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(self.1)?;
+            }
+            fmt::Display::fmt(item, f)?;
+        }
+        Ok(())
+    }
+}
+
+const POLL_INTERVAL: Duration = Duration::from_millis(120);
+const HOT_PROFILE_NAME: &str = "rune-hot";
+
+const RUNE_HOT_PROFILE_CONFIG: &[&str] = &[
+    r#"profile.rune-hot.inherits="dev""#,
+    "profile.rune-hot.debug=0",
+    "profile.rune-hot.incremental=true",
+    "profile.rune-hot.package.png.opt-level=3",
+    "profile.rune-hot.package.fdeflate.opt-level=3",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangeDecision {
+    Patch { files: Vec<String> },
+    WaitForSyntax { file: String, error: String },
+    Restart { reason: String },
+}
+
+fn push_shell_quoted(out: &mut String, arg: &str) {
+    if arg.is_empty() {
+        out.push_str("''");
+        return;
+    }
+    let safe = arg.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-'
+            )
+    });
+    if safe {
+        out.push_str(arg);
+        return;
+    }
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+}
+
+/// Quotes a single argument using POSIX shell rules compatible with `shell_words::split` (which
+/// `dx` uses to parse `--cargo-args`).
+pub fn shell_quote_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    push_shell_quoted(&mut out, arg);
+    out
+}
+
+/// The first app argument `dx serve --args` can't hand the app as it is: dx splits that string
+/// on whitespace without unquoting it, so an argument that is empty or holds whitespace would
+/// arrive dropped or in pieces. Every other argument, quotes and all, arrives intact.
+pub(crate) fn dx_unsplittable_arg(args: &[String]) -> Option<&str> {
+    args.iter().map(String::as_str).find(|a| a.is_empty() || a.chars().any(char::is_whitespace))
+}
+
+/// Joins arguments with POSIX shell quoting so `shell_words::split` recovers each token verbatim.
+pub fn shell_join(args: &[String]) -> String {
+    let cap: usize = args.iter().map(|a| a.len() + 3).sum();
+    let mut out = String::with_capacity(cap);
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        push_shell_quoted(&mut out, arg);
+    }
+    out
+}
+
+/// Evaluates a snapshot diff against `patch_globs` and the embedded AST guard.
+pub fn classify_change(
+    crate_key: &str,
+    patch_globs: &[String],
+    before: &Snapshot,
+    after: &Snapshot,
+) -> Option<ChangeDecision> {
+    let diff = diff_snapshots(before, after);
+    if diff.is_empty() {
+        return None;
+    }
+
+    if !diff.added.is_empty() || !diff.removed.is_empty() {
+        let mut names = diff.added;
+        names.extend(diff.removed);
+        names.sort_unstable();
+        return Some(ChangeDecision::Restart {
+            reason: format!("files added/removed: {}", Joined(names.as_slice(), ", ")),
+        });
+    }
+
+    let prefix = [crate_key.trim_end_matches('/'), "/"].concat();
+    let mut non_patchable: Vec<&str> = Vec::new();
+    for key in &diff.modified {
+        let is_patchable = key.strip_prefix(&prefix).is_some_and(|rel| {
+            rel.ends_with(".rs") && glob::matches_any(rel, patch_globs)
+        });
+        if !is_patchable {
+            non_patchable.push(key.as_str());
+        }
+    }
+    if !non_patchable.is_empty() {
+        return Some(ChangeDecision::Restart {
+            reason: format!(
+                "outside --patch globs: {}",
+                Joined(non_patchable.as_slice(), ", ")
+            ),
+        });
+    }
+
+    // Decode and syntax-check every modified file first so a mid-save syntax error in one file
+    // always reports WaitForSyntax rather than degrading crate-wide const checks on another file.
+    let mut parsed_edits = Vec::with_capacity(diff.modified.len());
+    for key in &diff.modified {
+        let old_bytes = before.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        let new_bytes = after.get(key).map(Vec::as_slice).unwrap_or(&[]);
+        let (Ok(old_src), Ok(new_src)) =
+            (std::str::from_utf8(old_bytes), std::str::from_utf8(new_bytes))
+        else {
+            return Some(ChangeDecision::Restart {
+                reason: format!("non-UTF-8 edit in {key}"),
+            });
+        };
+        if let Err(err) = guard::contract(new_src) {
+            return Some(ChangeDecision::WaitForSyntax {
+                file: key.clone(),
+                error: err.to_string(),
+            });
+        }
+        if let Err(err) = guard::contract(old_src) {
+            return Some(ChangeDecision::WaitForSyntax {
+                file: key.clone(),
+                error: err.to_string(),
+            });
+        }
+        parsed_edits.push((key, old_src, new_src));
+    }
+
+    for (key, old_src, new_src) in &parsed_edits {
+        let mut other_sources = Vec::new();
+        for (other_key, bytes) in before {
+            if other_key != *key
+                && other_key.ends_with(".rs")
+                && let Ok(src) = std::str::from_utf8(bytes)
+            {
+                other_sources.push(src);
+            }
+        }
+        for (other_key, _, other_new) in &parsed_edits {
+            if other_key != key {
+                other_sources.push(*other_new);
+            }
+        }
+        match guard::check_edit_in_crate(old_src, new_src, other_sources) {
+            GuardOutcome::Compatible => {}
+            GuardOutcome::RestartNeeded => {
+                return Some(ChangeDecision::Restart {
+                    reason: format!(
+                        "{key} (declaration, state schema, signature, startup code, or persistent macro changed)"
+                    ),
+                });
+            }
+            GuardOutcome::SyntaxError(err) => {
+                return Some(ChangeDecision::WaitForSyntax {
+                    file: (*key).clone(),
+                    error: err,
+                });
+            }
+        }
+    }
+
+    Some(ChangeDecision::Patch {
+        files: diff.modified,
+    })
+}
+
+/// Returns `true` when both standard input and standard output are attached to a TTY.
+pub fn stdio_is_interactive() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Resolves whether `dx serve` should run with `--interactive true` or `--interactive false`.
+///
+/// Explicit configuration (`--interactive`, `--no-interactive`, or `[dev] interactive`) always
+/// wins; otherwise interactive mode is enabled automatically when both stdin and stdout are TTYs.
+pub fn resolve_interactive(
+    explicit: Option<bool>,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+) -> bool {
+    explicit.unwrap_or(stdin_is_tty && stdout_is_tty)
+}
+
+/// Formats the startup banner line for guarded hot reload, accurately reflecting whether `dx`'s
+/// interactive TUI (build progress list and keyboard shortcuts) is enabled.
+pub fn format_hot_banner(cfg: &ResolvedDevConfig, interactive: bool, is_tty: bool) -> String {
+    let interactive_status = if interactive {
+        "on"
+    } else if !is_tty && cfg.interactive.is_none() {
+        "off [non-TTY; dx TUI and shortcuts disabled]"
+    } else {
+        "off [dx TUI and shortcuts disabled]"
+    };
+    format!(
+        "rune dev: guarded hot reload for `{}` (port {}, interactive: {}, patch: {})",
+        cfg.package,
+        cfg.port,
+        interactive_status,
+        Joined(cfg.patch.as_slice(), ", ")
+    )
+}
+
+/// Constructs the exact `dx serve` command-line arguments for a guarded Rune hot-patch session,
+/// enabling `dx`'s interactive TUI automatically when stdin and stdout are TTYs unless overridden
+/// via `cfg.interactive`.
+pub fn build_dx_args(cfg: &ResolvedDevConfig) -> Vec<String> {
+    build_dx_args_with_tty(
+        cfg,
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    )
+}
+
+/// Testable variant of [`build_dx_args`] with explicit TTY flags for stdin and stdout.
+pub fn build_dx_args_with_tty(
+    cfg: &ResolvedDevConfig,
+    stdin_is_tty: bool,
+    stdout_is_tty: bool,
+) -> Vec<String> {
+    let interactive = resolve_interactive(cfg.interactive, stdin_is_tty, stdout_is_tty);
+    let mut features: Vec<&str> = Vec::with_capacity(1 + cfg.features.len());
+    features.push("hot");
+    for f in &cfg.features {
+        let f = f.as_str();
+        if f != "hot" && !features.contains(&f) {
+            features.push(f);
+        }
+    }
+
+    // 18 fixed arguments, then at most `--bin <name>`, the hot-profile flag and `--args=`.
+    let mut args = Vec::with_capacity(22);
+    args.extend([
+        "serve".to_string(),
+        "--hot-patch".to_string(),
+        "--platform".to_string(),
+        "server".to_string(),
+        "--open".to_string(),
+        "false".to_string(),
+        "--interactive".to_string(),
+        if interactive { "true" } else { "false" }.to_string(),
+        "--addr".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        cfg.port.to_string(),
+        "--package".to_string(),
+        cfg.package.clone(),
+        "--features".to_string(),
+        features.join(","),
+        "--profile".to_string(),
+        HOT_PROFILE_NAME.to_string(),
+    ]);
+
+    if let Some(bin) = &cfg.bin {
+        args.push("--bin".to_string());
+        args.push(bin.clone());
+    }
+
+    if !cfg.meta.has_hot_profile {
+        let cap: usize = "--cargo-args=".len()
+            + RUNE_HOT_PROFILE_CONFIG
+                .iter()
+                .map(|item| "--config ".len() + item.len() + 3)
+                .sum::<usize>();
+        let mut flag = String::with_capacity(cap);
+        flag.push_str("--cargo-args=");
+        for (idx, item) in RUNE_HOT_PROFILE_CONFIG.iter().enumerate() {
+            if idx > 0 {
+                flag.push(' ');
+            }
+            flag.push_str("--config ");
+            push_shell_quoted(&mut flag, item);
+        }
+        args.push(flag);
+    }
+
+    // dx splits `--args` on whitespace and doesn't unquote it, so the arguments go joined by
+    // spaces as they are: quoting them would hand the app the quotes. One that can't survive
+    // the split is refused before dx starts (`dx_unsplittable_arg`).
+    if !cfg.app_args.is_empty() {
+        args.push(format!("--args={}", Joined(&cfg.app_args, " ")));
+    }
+
+    args
+}
+
+/// Ensures `<workspace_root>/Cargo.lock` exists before mirroring and spawning `dx`.
+///
+/// Stock `dx` aborts `cargo metadata` after ~200 s with a misleading `--offline` hint when a
+/// project has no `Cargo.lock` and must resolve a full dependency graph from scratch. Generating
+/// the lockfile up front lets Cargo stream its real progress and diagnostics without any hidden
+/// timeout, and lets `sync_mirror` stage `Cargo.lock` so `dx`'s `cargo metadata` finishes in
+/// seconds.
+pub fn ensure_workspace_lockfile(
+    manifest_path: &Path,
+    workspace_root: &Path,
+) -> Result<bool, CliError> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
+    ensure_workspace_lockfile_with(&cargo, manifest_path, workspace_root)
+}
+
+/// Testable implementation of `ensure_workspace_lockfile` using an explicit `cargo` binary.
+pub fn ensure_workspace_lockfile_with(
+    cargo_bin: &OsStr,
+    manifest_path: &Path,
+    workspace_root: &Path,
+) -> Result<bool, CliError> {
+    if workspace_root.join("Cargo.lock").is_file() {
+        return Ok(false);
+    }
+    println!(
+        "rune dev: no Cargo.lock in {}; running `cargo generate-lockfile` before starting dx...",
+        workspace_root.display()
+    );
+    let status = Command::new(cargo_bin)
+        .arg("generate-lockfile")
+        .arg("--manifest-path")
+        .arg(manifest_path)
+        .current_dir(workspace_root)
+        .status()
+        .map_err(|err| CliError::new(format!("failed to invoke cargo generate-lockfile: {err}")))?;
+    if status.success() {
+        Ok(true)
+    } else {
+        let code = status.code().unwrap_or(1);
+        Err(CliError::with_code(
+            format!(
+                "cargo generate-lockfile failed (status {code}); fix the manifest or network/registry issue above and retry (passing --offline only works when all dependencies are already cached locally)"
+            ),
+            code,
+        ))
+    }
+}
+
+/// Runs the guarded hot-patching loop with a fixed config.
+pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> {
+    let initial = cfg.clone();
+    run_hot_with_reloader(initial, dx_path, || Ok(cfg.clone()))
+}
+
+/// Runs the guarded hot-patching loop, reloading `ResolvedDevConfig` on each restart so edits to
+/// `Cargo.toml` or `rune.toml` take effect without restarting `rune dev`.
+pub fn run_hot_with_reloader<F>(
+    mut cfg: ResolvedDevConfig,
+    dx_path: &Path,
+    mut reload_cfg: F,
+) -> Result<(), CliError>
+where
+    F: FnMut() -> Result<ResolvedDevConfig, CliError>,
+{
+    let initial_stdin_tty = std::io::stdin().is_terminal();
+    let initial_stdout_tty = std::io::stdout().is_terminal();
+    let initial_interactive =
+        resolve_interactive(cfg.interactive, initial_stdin_tty, initial_stdout_tty);
+    println!(
+        "{}",
+        format_hot_banner(
+            &cfg,
+            initial_interactive,
+            initial_stdin_tty && initial_stdout_tty,
+        )
+    );
+
+    let mut cache = FileCache::default();
+    let mut first_run = true;
+    let mut clear_fingerprints_next = false;
+    let handoff = DevStateHandoff::from_env().ok();
+
+    loop {
+        if !first_run {
+            match reload_cfg() {
+                Ok(updated) => cfg = updated,
+                Err(err) => {
+                    eprintln!(
+                        "rune dev: keeping previous config after reload error: {}",
+                        err.message
+                    );
+                }
+            }
+        }
+        first_run = false;
+
+        let mirror_dir = mirror_dir_for(&cfg.meta.manifest_path);
+        let target_dir = cfg
+            .target_dir
+            .clone()
+            .unwrap_or_else(|| default_target_dir_for(&cfg.meta.manifest_path));
+
+        if std::mem::take(&mut clear_fingerprints_next) {
+            clear_manifest_fingerprints(&target_dir, HOT_PROFILE_NAME, &cfg.package);
+        }
+
+        ensure_workspace_lockfile(&cfg.meta.manifest_path, &cfg.meta.workspace_root)?;
+
+        let layout = discover_layout(&cfg.meta.manifest_path)?;
+        let sources = layout.source_entries();
+        let mut baseline = scan_sources(&mut cache, &sources).map_err(|err| {
+            CliError::new(format!("failed to scan project files: {err}"))
+        })?;
+        sync_mirror(&mirror_dir, &layout.crate_key, &baseline)?;
+        touch_bin_entries(
+            &mirror_dir,
+            &layout.crate_key,
+            &baseline,
+            Some(&cfg.package),
+            cfg.bin.as_deref(),
+        )?;
+
+        let dx_cwd = join_posix(&mirror_dir, &layout.crate_key);
+        let stdin_is_tty = std::io::stdin().is_terminal();
+        let stdout_is_tty = std::io::stdout().is_terminal();
+        let interactive = resolve_interactive(cfg.interactive, stdin_is_tty, stdout_is_tty);
+        let dx_args = build_dx_args_with_tty(&cfg, stdin_is_tty, stdout_is_tty);
+
+        let mut cmd = Command::new(dx_path);
+        cmd.args(&dx_args)
+            .current_dir(&dx_cwd)
+            .env("RUSTC_WRAPPER", "")
+            .env("CARGO_INCREMENTAL", "1")
+            .env("CARGO_BUILD_JOBS", cfg.jobs.to_string())
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .env("RUNE_DEV_GUARDED", "1")
+            .env("RUNE_HOT", "1");
+        if let Some(h) = &handoff {
+            h.apply_env(&mut cmd);
+        }
+
+        let spawn_result = if interactive {
+            ChildGuard::spawn_interactive(&mut cmd)
+        } else {
+            ChildGuard::spawn(&mut cmd)
+        };
+        let mut child = spawn_result.map_err(|err| {
+            CliError::new(format!(
+                "failed to start {}: {err}",
+                dx_path.display()
+            ))
+        })?;
+
+        let mut last_syntax_notice: Option<String> = None;
+
+        loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|err| CliError::new(format!("failed waiting on dx: {err}")))?
+            {
+                if let Err(err) = sync_generated_lockfile(
+                    &mirror_dir,
+                    &layout,
+                    &cfg.meta.workspace_root,
+                    &baseline,
+                ) {
+                    eprintln!("rune dev: warning: {}", err.message);
+                }
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(CliError::with_code(
+                    format!("dx exited with status {}", status.code().unwrap_or(1)),
+                    status.code().unwrap_or(1),
+                ));
+            }
+
+            thread::sleep(POLL_INTERVAL);
+
+            let current_sources = layout.source_entries();
+            let Ok(current) = scan_sources(&mut cache, &current_sources) else {
+                // An editor is mid-save; retry on the next tick.
+                continue;
+            };
+
+            let Some(decision) =
+                classify_change(&layout.crate_key, &cfg.patch, &baseline, &current)
+            else {
+                continue;
+            };
+
+            match decision {
+                ChangeDecision::Patch { files } => {
+                    last_syntax_notice = None;
+                    for key in &files {
+                        if let Some(bytes) = current.get(key) {
+                            let dest = join_posix(&mirror_dir, key);
+                            atomic_write(&dest, bytes)?;
+                        }
+                    }
+                    baseline = current;
+                    // When dx's interactive TUI owns the alternate screen, dx displays the live
+                    // hot-patch result itself; writing directly to stdout would corrupt the TUI.
+                    if !interactive {
+                        println!("rune dev: patched {}", Joined(files.as_slice(), ", "));
+                    }
+                }
+                ChangeDecision::WaitForSyntax { file, error } => {
+                    let msg = format!("{file}: {error}");
+                    if last_syntax_notice.as_deref() != Some(msg.as_str()) {
+                        eprintln!("rune dev: edit not ready in {file}: {error}");
+                        last_syntax_notice = Some(msg);
+                    }
+                }
+                ChangeDecision::Restart { reason } => {
+                    let changed_keys = diff_snapshots(&baseline, &current).all_changed();
+                    clear_fingerprints_next = is_manifest_change(&changed_keys);
+                    // Give any app opted into `App::dev_state` a brief window to snapshot its
+                    // state before stopping `dx` and the app process group.
+                    if let Some(h) = &handoff {
+                        h.request_save();
+                    }
+                    // Stop dx first so its TUI exits the alternate screen and restores terminal
+                    // state before we print the restart reason on the main screen.
+                    child.stop();
+                    println!("rune dev: restart needed: {reason}");
+                    println!("rune dev: rebuilding and relaunching...");
+                    if let Err(err) = sync_generated_lockfile(
+                        &mirror_dir,
+                        &layout,
+                        &cfg.meta.workspace_root,
+                        &baseline,
+                    ) {
+                        eprintln!("rune dev: warning: {}", err.message);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}

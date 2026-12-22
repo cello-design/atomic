@@ -1,0 +1,12 @@
+/target
+/out
+/launch/work
+
+/.atomic-session/
+/.atomic-history/
+/.atomic-generated/
+/.atomic-exports.json
+/.atomic-branches/
+/.atomic-captures/
+/.atomic-taste-bank/
+*.bundle

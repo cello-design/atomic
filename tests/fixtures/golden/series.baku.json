@@ -1,0 +1,82 @@
+{
+  "styleId": "human-readable",
+  "look": "pbr",
+  "world_linear_rgba": [
+    0.00561,
+    0.00857,
+    0.01161,
+    1.0
+  ],
+  "palette_linear_rgba": {
+    "bg": [
+      0.00561,
+      0.00857,
+      0.01161,
+      1.0
+    ],
+    "surface": [
+      0.01161,
+      0.01764,
+      0.02416,
+      1.0
+    ],
+    "ink": [
+      1.0,
+      0.9131,
+      0.73791,
+      1.0
+    ],
+    "muted": [
+      0.47932,
+      0.52712,
+      0.57758,
+      1.0
+    ],
+    "accent": [
+      1.0,
+      0.61721,
+      0.09759,
+      1.0
+    ],
+    "on_accent": [
+      0.00802,
+      0.00972,
+      0.01229,
+      1.0
+    ],
+    "border": [
+      0.0331,
+      0.05286,
+      0.07227,
+      1.0
+    ],
+    "danger": [
+      0.87137,
+      0.12744,
+      0.06663,
+      1.0
+    ]
+  },
+  "lighting": {
+    "key_temp_k": 4800,
+    "key_fill_ratio": 3.5
+  },
+  "materials": {
+    "roughness_base": 0.45,
+    "freestyle_stroke_px": 1.5
+  },
+  "motion": {
+    "spring_stiffness": 260,
+    "spring_damping": 24,
+    "enter_frames": 16,
+    "exit_frames": 10,
+    "curve": "cubic-out"
+  },
+  "guardrails": {
+    "voice_policy": "1.5.1",
+    "ban_unrequested_gradients": true,
+    "ban_filler_badges": true,
+    "require_source_for_charts": true,
+    "notes": []
+  }
+}

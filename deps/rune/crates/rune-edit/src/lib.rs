@@ -1,0 +1,412 @@
+//! Single and rich text-field editing: the attributed model an app owns (`TextEdit`) and the
+//! key/IME events the shell routes to the focused field. Movement that depends on wrapping
+//! (up/down, line start/end) uses the field's current Parley layout, rebuilt by the runtime
+//! before each event.
+//!
+//! Invariants: `anchor` and `focus` are byte offsets on char boundaries of `text`; preedit text
+//! is never part of `text` until committed; inline `marks` are non-empty char-boundary byte
+//! ranges sorted by start; `blocks()` exposes one entry per `\n`-separated line of `text` (stored sparsely).
+
+use std::ops::Range;
+use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
+
+use rune_core::color::Color;
+use rune_text::Link;
+
+mod amend;
+mod blocks;
+mod budget;
+mod caret_motion;
+mod commands;
+mod direction_keys;
+mod display;
+mod drag;
+mod display_map;
+mod document;
+mod format;
+mod history;
+mod history_json;
+mod html;
+mod ime;
+mod input;
+mod keys;
+mod marks;
+mod model;
+mod multi_caret;
+mod pills;
+mod replace;
+mod rules;
+mod secret;
+mod secure;
+mod substitutions;
+mod typing;
+
+pub use budget::{BudgetScope, InputBudget, LengthUnit};
+#[doc(hidden)]
+pub use caret_motion::{
+    Arrow as CaretArrow, CaretMove, Landing as CaretLanding, classify_caret_key, classify_caret_key_on, collapse_edge,
+    home_end_is_doc, next_word_in, next_word_in_on, prev_word_in, space_ahead, visual_in,
+};
+#[doc(hidden)]
+pub use commands::{EditCmd, KeyCommands};
+#[doc(hidden)]
+pub use direction_keys::{DirChord, step_dir_chord};
+pub use display_map::{DisplayMap, DisplaySpan};
+pub use drag::DraggedSlice;
+#[doc(hidden)]
+pub use history::History;
+pub use html::{HtmlImage, HtmlOptions, HtmlPill, IMAGE_FALLBACK_LABEL};
+pub use ime::{Clause, Ime};
+#[doc(hidden)]
+pub use ime::{IME_WINDOW_BYTES, ImeText};
+pub use keys::{Key, KeyEvent, KeyModifierState, KeyPlatform, KeySide, MediaKey, Modifier, Mods};
+#[doc(hidden)]
+pub use keys::{ALT, CTRL, HYPER, PRIMARY, SHIFT, SUPER, fold, held};
+pub use model::{
+    Block, CodeBlockStyle, MAX_HEADING_LEVEL, MAX_LIST_LEVEL, Mark, MarkRange, ParagraphInfo,
+    RichStyle,
+};
+pub use multi_caret::Caret;
+#[doc(hidden)]
+pub use multi_caret::SavedCaret;
+#[doc(hidden)]
+pub use replace::{next_char, prev_backspace, prev_char};
+pub use secret::{SecretInput, SecretString, SecretVisibility};
+#[doc(hidden)]
+pub use secure::{MULTILINE_SECURE_MASK, Masking};
+pub use substitutions::{QuoteStyle, TextReplacement, TextSubstitutions};
+
+use blocks::{BlockStore, SharedSlice, SparseBlocks};
+use budget::EditOrigin;
+use caret_motion::Column;
+use direction_keys::FieldDir;
+use display_map::PlainMapCache;
+use history::{EditKind, EditedTag, Group};
+use multi_caret::SecondaryCaret;
+use replace::{count_newlines, flat_offset, flat_runs, flatten_line};
+use secure::{EditRevision, LineMode};
+use typing::Typing;
+
+#[derive(Clone, Default, PartialEq)]
+pub struct TextEdit {
+    /// Use `replace_text` to replace a secret without leaving its old allocation behind.
+    pub text: String,
+    pub anchor: usize,
+    pub focus: usize,
+    /// Additional carets/selections for multi-cursor editing; empty in single-caret mode.
+    secondary: Vec<SecondaryCaret>,
+    /// The input method's composition (`TextEdit::preedit`).
+    composition: ime::Composition,
+    pub focused: bool,
+    marks: SharedSlice<MarkRange>,
+    blocks: BlockStore,
+    /// Line indices (`> 0`) created by `Shift+Return` (`<br>`): indented with their block,
+    /// without starting a new list marker or incrementing list numbering.
+    pub(crate) soft_breaks: SharedSlice<u32>,
+    /// The style the next typed text takes: a mark toggled on an empty selection arms it.
+    typing: Typing,
+    history: Arc<History>,
+    /// Set inside [`TextEdit::undo_group`]: edits record nothing until the outermost group ends.
+    group: Group,
+    secure: bool,
+    revealed: bool,
+    /// Mirrors the field's `El::single_line()`; the runtime sets it before each edit.
+    line_mode: LineMode,
+    /// Length budget (`El::max_len` / `El::input_budget` / `TextEdit::set_input_budget`).
+    input_budget: Option<InputBudget>,
+    /// Opt-in macOS code-editor mode: plain `Home`/`End` move to the current visual line's edges
+    /// instead of the document's ends. Off by default.
+    line_home_end: bool,
+    /// Multi-line document-editor mode: plain `Return` inserts a newline and primary+`Return` submits.
+    return_inserts_newline: bool,
+    /// Formatting keys and rich paste are on (see [`TextEdit::rich`]).
+    rich: bool,
+    /// The mark kinds this field keeps, one bit per [`Mark::kind_order`]; `None` keeps
+    /// [`DEFAULT_ALLOWED_MARKS`] (every kind except [`Mark::Color`]).
+    allowed_marks: Option<u16>,
+    /// The block kinds this field keeps ([`Block::kind_bit`]); `None` keeps all.
+    allowed_blocks: Option<u16>,
+    /// Whether a user has edited the value since `replace_text`.
+    edited_tag: EditedTag,
+    content_rev: EditRevision,
+    /// The column a run of Up and Down keeps.
+    column: Column,
+    /// Which side of `focus` the caret is drawn on where two runs of different direction meet:
+    /// a byte there has a place at the end of one run and at the start of the other. Arrows
+    /// and presses set it; anything else puts it before the byte that follows.
+    #[doc(hidden)]
+    pub affinity: parley::Affinity,
+    /// The direction Ctrl+Left Shift or Ctrl+Right Shift set (`direction_keys`).
+    dir: FieldDir,
+    /// Sorted, disjoint byte ranges of `text` concealed from layout, caret stops and a11y.
+    concealed: Vec<Range<usize>>,
+    /// Sorted, disjoint `(model_range, replacement)` ranges drawn in place of `text` bytes.
+    replacements: Vec<(Range<usize>, String)>,
+    /// The display map those transforms draw, built on first use and dropped when they change.
+    /// Derived state, so `PartialEq` compares the transforms rather than the cache.
+    plain_map: PlainMapCache,
+    /// Strict left-to-right byte-order drawing, bypassing UAX #9 bidi reordering.
+    byte_order: bool,
+    /// Automatic text substitutions (`smart_quotes`, `smart_dashes`, `text_replacement`).
+    substitutions: TextSubstitutions,
+    /// User-defined text replacements consulted when `substitutions.text_replacement` is on.
+    text_replacements: Option<Arc<[TextReplacement]>>,
+    /// Optional locale/user typographic quote pair used by Smart Quotes.
+    quote_style: Option<Arc<QuoteStyle>>,
+}
+
+impl std::fmt::Debug for TextEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("TextEdit");
+        if self.secure {
+            s.field("text", &"[redacted]")
+                .field("anchor", &"[redacted]")
+                .field("focus", &"[redacted]");
+        } else {
+            s.field("text", &self.text)
+                .field("anchor", &self.anchor)
+                .field("focus", &self.focus);
+            if !self.secondary.is_empty() {
+                let extra: Vec<Caret> = self.secondary.iter().map(SecondaryCaret::as_caret).collect();
+                s.field("secondary", &extra);
+            }
+        }
+        s.field("focused", &self.focused)
+            .field("marks", &self.marks).field("blocks", &self.blocks)
+            .field("secure", &self.secure).field("revealed", &self.revealed).finish_non_exhaustive()
+    }
+}
+
+/// Hashes everything a field draws: text, selection, IME composition, focus, marks, blocks and
+/// whether it's secure or revealed. Pass the edit itself in a `memo` version so
+/// the field redraws as the caret or rich formatting changes. A hidden secure field hashes its
+/// length (single-line) or non-empty state (multi-line), not its text.
+impl std::hash::Hash for TextEdit {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        match self.masking() {
+            Masking::Hidden { multiline: true } => {
+                (!self.text.is_empty()).hash(h);
+                (self.anchor != self.focus).hash(h);
+            }
+            Masking::Hidden { multiline: false } => {
+                self.text.chars().count().hash(h);
+                self.anchor.hash(h);
+                self.focus.hash(h);
+            }
+            Masking::Plain | Masking::Shown => {
+                self.text.hash(h);
+                self.anchor.hash(h);
+                self.focus.hash(h);
+                if !self.secondary.is_empty() {
+                    self.secondary.len().hash(h);
+                    for c in &self.secondary {
+                        c.anchor.hash(h);
+                        c.focus.hash(h);
+                    }
+                }
+            }
+        }
+        self.composition.hash(h);
+        self.focused.hash(h);
+        self.marks.hash(h);
+        if !self.secure {
+            self.blocks.hash(h);
+        }
+        self.soft_breaks.hash(h);
+        self.typing.hash(h);
+        self.secure.hash(h);
+        self.revealed.hash(h);
+        self.is_single_line().hash(h);
+        self.dir.hash(h);
+        if !self.secure && !self.concealed.is_empty() {
+            self.concealed.hash(h);
+        }
+        if !self.secure && !self.replacements.is_empty() {
+            self.replacements.hash(h);
+        }
+        if self.byte_order {
+            self.byte_order.hash(h);
+        }
+    }
+}
+
+impl Drop for TextEdit {
+    fn drop(&mut self) {
+        wipe(&mut self.text);
+        self.cancel_composition();
+    }
+}
+
+/// Overwrites every byte `s` holds, its spare capacity too, with zeros the compiler can't leave
+/// out (volatile writes and a fence, as `zeroize`), then empties it. Eight bytes a write, not
+/// one: a 1.7 MB draft's copy goes in a tenth of a millisecond, where a byte at a time was most
+/// of one on every frame a long draft's field was built.
+#[allow(unsafe_code)]
+pub(crate) fn wipe(s: &mut String) {
+    // SAFETY: only zeros are written, inside the allocation (`capacity` bytes from its start),
+    // each at an address aligned for what's written there; the length is reset to 0 after.
+    unsafe {
+        let v = s.as_mut_vec();
+        let (p, cap) = (v.as_mut_ptr(), v.capacity());
+        let head = p.align_offset(8).min(cap);
+        let mut i = 0;
+        while i < head { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
+        while i + 8 <= cap { std::ptr::write_volatile(p.add(i).cast::<u64>(), 0); i += 8; }
+        while i < cap { std::ptr::write_volatile(p.add(i), 0u8); i += 1; }
+        v.set_len(0);
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Document text kept aside (an undo step's, a snapshot's): wiped when it goes, as the field's
+/// own text is.
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Wiped(pub String);
+
+impl std::ops::Deref for Wiped {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Wiped {
+    fn deref_mut(&mut self) -> &mut String {
+        &mut self.0
+    }
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// What an edit asks of the host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditOutcome {
+    pub submit: bool,
+    pub copy: Option<String>,
+    pub blur: bool,
+}
+
+impl TextEdit {
+    /// Whether plain `Home` and `End` (and `Shift+Home` / `Shift+End`) move to the current visual
+    /// line's edges on macOS instead of the document's ends. Off (`false`) by default so native
+    /// macOS navigation stays unchanged; on Windows and Linux plain `Home` and `End` always move
+    /// to the current visual line's edges.
+    pub fn line_home_end(&self) -> bool {
+        self.line_home_end
+    }
+
+    /// Opt into visual line-based `Home` and `End` on macOS (keeping `Cmd+Home`/`Cmd+End`,
+    /// `Ctrl+Home`/`Ctrl+End`, and `Cmd+Up`/`Cmd+Down` on the document's ends).
+    ///
+    /// ```
+    /// # use rune_edit::TextEdit;
+    /// let mut edit = TextEdit::new("first\nsecond");
+    /// edit.set_line_home_end(true);
+    /// assert!(edit.line_home_end());
+    /// ```
+    pub fn set_line_home_end(&mut self, on: bool) {
+        self.line_home_end = on;
+    }
+
+    /// Builder form of [`set_line_home_end`](Self::set_line_home_end).
+    ///
+    /// ```
+    /// # use rune_edit::TextEdit;
+    /// let edit = TextEdit::new("first\nsecond").with_line_home_end(true);
+    /// assert!(edit.line_home_end());
+    /// ```
+    pub fn with_line_home_end(mut self, on: bool) -> Self {
+        self.line_home_end = on;
+        self
+    }
+
+    /// The selection as ordered byte offsets, clamped to character boundaries of `text` (an app
+    /// may have replaced `text` without moving the caret).
+    pub fn range(&self) -> (usize, usize) {
+        let t = &self.text;
+        (Self::clamp_char_boundary(t, self.anchor.min(self.focus)), Self::clamp_char_boundary(t, self.anchor.max(self.focus)))
+    }
+
+    /// Move the caret to `byte` (clamped to a character boundary of `self.text`) and collapse the
+    /// selection, clearing any pending typing style.
+    pub fn set_caret(&mut self, byte: usize) {
+        self.set_selection(byte, byte);
+    }
+
+    /// Set the selection `anchor` and `focus` byte indices (clamped to character boundaries of
+    /// `self.text`), clearing any pending typing style. A selection that ends inside a
+    /// [`Mark::Pill`] grows to cover it.
+    pub fn set_selection(&mut self, anchor: usize, focus: usize) {
+        let prev_focus = self.focus;
+        self.anchor = Self::clamp_char_boundary(&self.text, anchor);
+        self.focus = Self::clamp_char_boundary(&self.text, focus);
+        self.secondary.clear();
+        // An app may have replaced `text` under the marks this snaps out of.
+        let forward = self.focus >= prev_focus;
+        self.sync_invariants();
+        self.snap_to_pills();
+        self.snap_to_display_transforms();
+        self.snap_off_rules(forward);
+        self.typing = Typing::Inherited;
+        self.column = Column::Free;
+        self.affinity = parley::Affinity::Downstream;
+    }
+
+    pub fn selected(&self) -> &str {
+        let (a, b) = self.range();
+        &self.text[a..b]
+    }
+
+    pub fn insert(&mut self, s: &str) {
+        self.insert_with(s, EditKind::Other, EditOrigin::Programmatic);
+    }
+
+    /// Line index (`0..line_count`) containing `byte`.
+    pub fn line_of_byte(&self, byte: usize) -> usize {
+        let clamped = byte.min(self.text.len());
+        count_newlines(&self.text.as_bytes()[..clamped])
+    }
+
+    /// Byte range (`start..end`, excluding `\n`) of 0-based `line_idx`.
+    pub fn line_range(&self, line_idx: usize) -> Range<usize> {
+        let mut cur = 0;
+        let mut start = 0;
+        for (i, b) in self.text.bytes().enumerate() {
+            if b == b'\n' {
+                if cur == line_idx {
+                    return start..i;
+                }
+                start = i + 1;
+                cur += 1;
+            }
+        }
+        if cur == line_idx {
+            start..self.text.len()
+        } else {
+            self.text.len()..self.text.len()
+        }
+    }
+
+    fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+        s.floor_char_boundary(idx)
+    }
+}
+
+#[cfg(test)]
+mod color_tests;
+#[cfg(test)]
+mod heading_rule_tests;
+#[cfg(test)]
+mod html_image_tests;
+#[cfg(test)]
+mod max_len_tests;
+#[cfg(test)]
+mod pill_copy_tests;
+#[cfg(test)]
+mod tests;

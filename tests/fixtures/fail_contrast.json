@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "extends": "series/style.json",
+  "id": "low-contrast",
+  "palette": {
+    "ink": "#3a4148",
+    "muted": "#1f272d"
+  }
+}

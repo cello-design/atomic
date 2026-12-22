@@ -1,0 +1,79 @@
+{
+  "styleId": "human-readable",
+  "palette": {
+    "bg": "#11171c",
+    "surface": "#1c242b",
+    "ink": "#fff5df",
+    "muted": "#b8c0c8",
+    "accent": "#ffce58",
+    "on_accent": "#16191d",
+    "border": "#33414c",
+    "danger": "#f06449"
+  },
+  "typography": {
+    "display": {
+      "family": "DM Sans",
+      "weight": 700,
+      "size_px": 96,
+      "line_height": 1.05,
+      "tracking": -0.02
+    },
+    "headline": {
+      "family": "DM Sans",
+      "weight": 700,
+      "size_px": 56,
+      "line_height": 1.12,
+      "tracking": -0.01
+    },
+    "lower_third": {
+      "family": "DM Sans",
+      "weight": 600,
+      "size_px": 34,
+      "line_height": 1.2,
+      "tracking": 0.0
+    },
+    "body": {
+      "family": "DM Sans",
+      "weight": 400,
+      "size_px": 28,
+      "line_height": 1.35,
+      "tracking": 0.0
+    },
+    "caption": {
+      "family": "DM Sans",
+      "weight": 600,
+      "size_px": 32,
+      "line_height": 1.2,
+      "tracking": 0.0
+    },
+    "mono": {
+      "family": "IBM Plex Mono",
+      "weight": 500,
+      "size_px": 24,
+      "line_height": 1.3,
+      "tracking": 0.0
+    }
+  },
+  "layout": {
+    "radius_px": 8,
+    "stroke_px": 2,
+    "pad_px": 32,
+    "safe_margin_pct": 8.0,
+    "grain_opacity": 0.04
+  },
+  "motion": {
+    "spring_stiffness": 260,
+    "spring_damping": 24,
+    "enter_frames": 16,
+    "exit_frames": 10,
+    "curve": "cubic-out"
+  },
+  "look": "pbr",
+  "guardrails": {
+    "voice_policy": "1.5.1",
+    "ban_unrequested_gradients": true,
+    "ban_filler_badges": true,
+    "require_source_for_charts": true,
+    "notes": []
+  }
+}

@@ -1,0 +1,451 @@
+//! The presented tree the render thread owns: presence (exits that stay mounted), layout animation
+//! by edges, screen-space travel, matched geometry, and the per-frame [`Presented`] output.
+
+use crate::carry::Carry;
+use crate::curve::{Anim, Curve};
+use crate::props::{NodeId, Prop, PropId, prop};
+use crate::snap::snap_rect;
+use crate::spring::{Spring, SpringPair};
+use crate::store::{AnimationStore, FxMap, MotionEvent, TrackId};
+use crate::trace::{Intent, MotionTrace, flags};
+use crate::transition::{Effect, Reveal, Transition};
+use crate::value::{Animatable, Color, Corners, MAX_LANES, Rect, Sides, Transform, Vec2, lanes};
+
+mod compact;
+mod control;
+mod frame;
+mod intern;
+mod layout;
+mod phase;
+mod presence;
+mod props;
+mod sparse;
+mod storage;
+mod trailing;
+mod travel;
+mod tree;
+
+use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
+use layout::D;
+use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
+use sparse::{FLAG_ALIVE, is_default_anchor};
+use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
+
+const NONE: u32 = u32::MAX;
+const B: usize = prop::BUILTIN_COUNT;
+
+/// Width-leads ratio for the X axis spring (native morph: `width_vd = 0.78 · vd`).
+pub const WIDTH_LEAD: f32 = 0.78;
+
+/// Where a node is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Entering,
+    Present,
+    /// Removed by the app; still drawn until its exit settles. `generation` guards against stale exits.
+    Exiting { generation: u32 },
+}
+
+/// Whether an insert is part of the first build (no animation, Kit rule 6) or a later change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mount {
+    Initial,
+    Animated,
+}
+
+/// The coordinate space layout motion is tracked in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Travel {
+    /// Edges animate in parent space; an unchanged child rides its parent.
+    #[default]
+    Parent,
+    /// The node travels one straight screen-space path from where it was seen to where it lands,
+    /// whatever its ancestors do (Kit rule 12). Interpolates start and end root-space rects with
+    /// one progress per axis.
+    Screen,
+}
+
+/// How a frame change animates: per-axis curves, directional edge lead, and travel space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutAnim {
+    pub x: Anim,
+    pub y: Anim,
+    pub lead: Option<(Anim, Anim)>,
+    pub travel: Travel,
+}
+
+impl LayoutAnim {
+    pub fn new(anim: impl Into<Anim>) -> LayoutAnim {
+        let a = anim.into();
+        LayoutAnim { x: a, y: a, lead: None, travel: Travel::Parent }
+    }
+    pub fn axes(x: impl Into<Anim>, y: impl Into<Anim>) -> LayoutAnim {
+        LayoutAnim { x: x.into(), y: y.into(), lead: None, travel: Travel::Parent }
+    }
+    /// The X axis springs faster (duration × 0.78), so a widening surface fits its content first
+    /// (Kit rule 9: "the width should animate much faster").
+    pub fn width_leads(mut self) -> LayoutAnim {
+        if let Curve::Spring(s) = self.x.curve {
+            self.x.curve = Curve::Spring(s.with_duration(s.duration * WIDTH_LEAD));
+        }
+        self
+    }
+    /// When an axis travels, its leading edge in the direction of travel uses `lead` and its
+    /// trailing edge uses `trail` (width leads along the travel direction).
+    pub fn lead(mut self, lead: impl Into<Anim>, trail: impl Into<Anim>) -> LayoutAnim {
+        self.lead = Some((lead.into(), trail.into()));
+        self
+    }
+    pub fn screen(mut self) -> LayoutAnim {
+        self.travel = Travel::Screen;
+        self
+    }
+    pub const INSTANT: LayoutAnim =
+        LayoutAnim { x: Anim::INSTANT, y: Anim::INSTANT, lead: None, travel: Travel::Parent };
+
+    pub(crate) fn is_instant(&self) -> bool {
+        self.x.is_instant()
+            && self.y.is_instant()
+            && self.lead.is_none_or(|(lead, trail)| lead.is_instant() && trail.is_instant())
+    }
+}
+
+impl From<Spring> for LayoutAnim {
+    fn from(s: Spring) -> Self {
+        LayoutAnim::new(s)
+    }
+}
+impl From<Anim> for LayoutAnim {
+    fn from(a: Anim) -> Self {
+        LayoutAnim::new(a)
+    }
+}
+impl From<SpringPair> for LayoutAnim {
+    fn from(p: SpringPair) -> Self {
+        LayoutAnim::new(p.enter)
+    }
+}
+
+/// What the app side sends when a keyed node appears.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeSpec {
+    pub parent: Option<NodeId>,
+    /// Layout frame in parent space, at the target state.
+    pub frame: Rect,
+    pub opacity: f32,
+    pub radius: Corners,
+    pub fill: Color,
+    pub transition: Transition,
+}
+
+impl NodeSpec {
+    pub fn new(frame: Rect) -> NodeSpec {
+        NodeSpec {
+            parent: None,
+            frame,
+            opacity: 1.0,
+            radius: Corners::ZERO,
+            fill: Color::TRANSPARENT,
+            transition: Transition::opacity(),
+        }
+    }
+    pub fn parent(mut self, parent: NodeId) -> Self {
+        self.parent = Some(parent);
+        self
+    }
+    pub fn opacity(mut self, o: f32) -> Self {
+        self.opacity = o;
+        self
+    }
+    pub fn radius(mut self, r: impl Into<Corners>) -> Self {
+        self.radius = r.into();
+        self
+    }
+    pub fn fill(mut self, c: Color) -> Self {
+        self.fill = c;
+        self
+    }
+    pub fn transition(mut self, t: Transition) -> Self {
+        self.transition = t;
+        self
+    }
+}
+
+impl From<f32> for Corners {
+    fn from(r: f32) -> Corners {
+        Corners::all(r)
+    }
+}
+
+/// A soft clip in the node's own coordinates: how far each side is pulled in, and how wide the
+/// gradient ramp on that side is. The renderer evaluates it as an SDF ramp (Kit rule 11).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mask {
+    pub inset: Sides,
+    pub feather: Sides,
+}
+
+impl Mask {
+    pub fn is_none(&self) -> bool {
+        self.inset == Sides::ZERO && self.feather == Sides::ZERO
+    }
+}
+
+/// Everything the renderer needs to draw one node this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Presented {
+    pub node: NodeId,
+    pub parent: Option<NodeId>,
+    /// Root-space rect including every ancestor's (and this node's) translation, both edges
+    /// snapped to 1/64 device px. Shapes, borders and shadows are drawn at this size.
+    pub rect: Rect,
+    /// This node's own opacity (presence × property). Ancestors apply theirs as group opacity.
+    pub opacity: f32,
+    /// Scale and rotation about `anchor` (translation is already in `rect`). Ancestors' scale and
+    /// rotation compose down the tree, like `CALayer`.
+    pub transform: Transform,
+    /// Root-space pivot for `transform`.
+    pub anchor: Vec2,
+    /// Own plus presence Gaussian blur sigma in points. Zero means "attach no filter".
+    pub blur: f32,
+    pub radius: Corners,
+    pub fill: Color,
+    pub mask: Mask,
+    pub phase: Phase,
+    /// False while exiting with `pop_layout`: the app's layout should no longer reserve space.
+    pub in_flow: bool,
+    /// motion-lint flags (animated, ancestorAnimated, clipped, filtered) and intent bits
+    /// (own `<< 8`, ancestor `<< 16`).
+    pub flags: u32,
+    /// How much of this node's own shape is drawn, 0 to 1 ([`crate::Transition::draw`]).
+    pub draw: f32,
+}
+
+impl Presented {
+    /// The 2×3 affine for `transform` about `anchor`.
+    pub fn affine(&self) -> [f32; 6] {
+        self.transform.to_affine(self.anchor)
+    }
+}
+
+/// One matched-geometry handover completed by [`Scene::match_geometry`] and its siblings:
+/// `from` left the scene immediately and `to` took over from `start` toward `end`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Handover {
+    pub from: NodeId,
+    pub to: NodeId,
+    pub start: Rect,
+    pub end: Rect,
+}
+
+/// One frame's output.
+pub struct FrameOutput<'a> {
+    /// Nodes whose presented values changed, parents before children.
+    pub changed: &'a [Presented],
+    /// Nodes whose exit settled this frame: draw nothing for them from now on.
+    pub exited: &'a [NodeId],
+    pub events: &'a [MotionEvent],
+    /// Anything still moving? If not, the display link can pause.
+    pub animating: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Path {
+    start: Rect,
+    end_local: Rect,
+    /// Its parent's root-space target origin as the last frame drew it.
+    origin: Vec2,
+    /// Matched source rotation (radians) blended along the shortest arc into the node's own
+    /// `prop::ROTATION` as travel runs from 0 to 1. `None` for non-matched screen paths.
+    start_rotation: Option<f32>,
+}
+
+#[derive(Clone)]
+pub(super) struct Node {
+    id: NodeId,
+    parent: u32,
+    first_child: u32,
+    last_child: u32,
+    next_sibling: u32,
+    prev_sibling: u32,
+    frame: Rect,
+    opacity: f32,
+    transition: TransitionId,
+    visual: VisualId,
+    presence: PresenceSlot,
+    /// How many exits this node has been through, reported with an exiting phase.
+    generation: u32,
+    /// Index into `Scene::hot_tracks`, or `NONE` when no hot built-in track is cached.
+    hot_slot: u32,
+    /// Bitmask of built-in properties (`0..B`) currently cached on this node (hot slab or cold).
+    track_mask: u16,
+    /// Packed boolean and sparse-map presence flags (`FLAG_*` in `scene::sparse`).
+    node_flags: u16,
+    /// Root-space layout rect this frame (unsnapped) and the origin children ride (with offsets).
+    world: Rect,
+    origin: Vec2,
+    last: LastPose,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Node>() == 128);
+const _: () = assert!(core::mem::size_of::<Node>() <= 128);
+
+/// Where a node comes to rest (see [`Scene::rest`]), beside `Scene::nodes` so the nodes the
+/// renderer reads every frame stay the same size.
+#[derive(Clone, Copy)]
+struct Rest {
+    /// Unquantized root-space presented origin accumulated in `f64` across ancestor frames so
+    /// counter-sliding offsets and deep/scrolled subtrees avoid `f32` binade rounding.
+    origin_x: f64,
+    origin_y: f64,
+    /// Unquantized root-space resting origin matching the target rect, accumulated in `f64`.
+    rest_x: f64,
+    rest_y: f64,
+    /// Root-space resting width and height (points) with every track at its target.
+    w: f32,
+    h: f32,
+    /// Resting rect differs from where the node is this frame.
+    moving: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<Rest>() == 48);
+
+impl Rest {
+    #[inline]
+    fn rect(self) -> Rect {
+        Rect::new(self.rest_x as f32, self.rest_y as f32, self.w, self.h)
+    }
+}
+
+const REST_ZERO: Rest = Rest {
+    origin_x: 0.0,
+    origin_y: 0.0,
+    rest_x: 0.0,
+    rest_y: 0.0,
+    w: 0.0,
+    h: 0.0,
+    moving: false,
+};
+
+/// The render thread's animated tree.
+pub struct Scene {
+    store: AnimationStore,
+    nodes: Vec<Node>,
+    rests: Vec<Rest>,
+    free: Vec<u32>,
+    index: FxMap<u64, u32>,
+    root_head: u32,
+    root_tail: u32,
+    order: Vec<u32>,
+    order_pos: Vec<u32>,
+    order_dirty: bool,
+    dirty_slots: Vec<u32>,
+    dirty_all: bool,
+    #[cfg(test)]
+    pub(super) force_full_present: bool,
+    out: Vec<Presented>,
+    /// Subset of `out` node ids whose paint-visible pose changed (or whose own tracks/props were
+    /// marked dirty), skipping descendants cascaded from an ancestor whose origin stayed still.
+    paint_changed: Vec<NodeId>,
+    /// What [`Scene::present`] presented after the motion trace wrote its frame, for the next.
+    late: Vec<Presented>,
+    /// Nodes currently in [`Phase::Exiting`], in no fixed order.
+    exiting: Vec<NodeId>,
+    exited: Carry<NodeId>,
+    to_remove: Vec<u32>,
+    /// Who is on a screen path, in the order the paths started. It only says who travels and in
+    /// what order; the path itself lives in `paths`.
+    travelling: Vec<u32>,
+    /// Sparse active screen-space travel paths keyed by scene node slot index.
+    paths: FxMap<u32, Path>,
+    /// Sparse soft-clip reveal descriptors keyed by scene node slot index (`FLAG_HAS_REVEAL`).
+    reveals: FxMap<u32, Reveal>,
+    /// Sparse non-default transform anchors (`!= (0.5, 0.5)`) keyed by slot (`FLAG_HAS_ANCHOR`).
+    anchors: FxMap<u32, Vec2>,
+    /// Sparse non-zero vertical edge ride factors keyed by slot (`FLAG_HAS_RIDE_VERTICAL`).
+    ride_verticals: FxMap<u32, f32>,
+    /// Interned transition definitions indexed by `Node::transition`.
+    transitions: TransitionTable,
+    /// Interned base `(Corners, Color)` pairs indexed by `Node::visual`.
+    visuals: VisualTable,
+    /// Dense side slab holding active `Entering`/`Exiting` and custom `Presence` pairs.
+    presences: PresenceSlab,
+    /// Dense recycled slab holding hot built-in track caches indexed by `Node::hot_slot`.
+    hot_tracks: HotTrackSlab,
+    /// Sparse side table for the 8 cold built-in tracks, keyed by `(slot << 4) | prop_id`.
+    cold_tracks: FxMap<u64, TrackId>,
+    /// Sparse side table holding non-derived `Presented` fields (radius/fill/mask/anchor/exiting_gen).
+    presented_extras: FxMap<u32, PresentedExtra>,
+    /// Pixel scale used when the live nodes' `LastPose` values were last presented.
+    presented_scale: f32,
+    trace: Option<MotionTrace>,
+    intents: Vec<(NodeId, u32, f32)>,
+    /// Matched-geometry handovers completed since the last [`Scene::take_handovers`].
+    handovers: Vec<Handover>,
+    /// Per-node enter/exit curves overriding `Transition::springs` (`set_transition_motion`).
+    transition_motion: FxMap<u64, (Anim, Anim)>,
+    /// Per-node enter/exit curves for non-spatial transition effects (`opacity` and `blur`),
+    /// overriding `Transition::springs` / `transition_motion` (`set_transition_opacity_motion`).
+    transition_opacity_motion: FxMap<u64, (Anim, Anim)>,
+    /// Sparse track cache for `prop::PRESENCE_OPACITY`.
+    presence_opacity_tracks: FxMap<u64, TrackId>,
+    /// `keep_flights`: landings leave motion already on its way to the same value.
+    keep: bool,
+    /// Monotonic counter bumped on presence-mutating operations (`insert`, `remove`, `unmount`,
+    /// `reenter`, finished exit removal) so callers can detect external mutations.
+    mutation_gen: u64,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scene {
+    pub fn new() -> Scene {
+        Scene {
+            store: AnimationStore::new(),
+            nodes: Vec::new(),
+            rests: Vec::new(),
+            free: Vec::new(),
+            index: FxMap::default(),
+            root_head: NONE,
+            root_tail: NONE,
+            order: Vec::new(),
+            order_pos: Vec::new(),
+            order_dirty: false,
+            dirty_slots: Vec::new(),
+            dirty_all: false,
+            #[cfg(test)]
+            force_full_present: false,
+            out: Vec::new(),
+            paint_changed: Vec::new(),
+            late: Vec::new(),
+            exiting: Vec::new(),
+            exited: Carry::new(),
+            to_remove: Vec::new(),
+            travelling: Vec::new(),
+            paths: FxMap::default(),
+            reveals: FxMap::default(),
+            anchors: FxMap::default(),
+            ride_verticals: FxMap::default(),
+            transitions: TransitionTable::new(),
+            visuals: VisualTable::new(),
+            presences: PresenceSlab::new(),
+            hot_tracks: HotTrackSlab::new(),
+            cold_tracks: FxMap::default(),
+            presented_extras: FxMap::default(),
+            presented_scale: 2.0,
+            trace: None,
+            intents: Vec::new(),
+            handovers: Vec::new(),
+            transition_motion: FxMap::default(),
+            transition_opacity_motion: FxMap::default(),
+            presence_opacity_tracks: FxMap::default(),
+            keep: false,
+            mutation_gen: 0,
+        }
+    }
+}

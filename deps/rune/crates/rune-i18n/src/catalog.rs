@@ -1,0 +1,530 @@
+//! The generated catalog: sorted key names, plural bases with their per-category keys, the
+//! locales, and one text blob plus span table per locale.
+
+use core::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use crate::format::PluralCategory;
+
+/// One supported locale: the app's id for it (`zht`), its BCP 47 tag (`zh-Hant`), the name it
+/// shows in a language picker, in its own language (`繁體中文`), and whether it reads right to left.
+#[derive(Clone, Copy, Debug)]
+pub struct LocaleInfo {
+    id: &'static str,
+    tag: &'static str,
+    label: &'static str,
+    rtl: bool,
+}
+
+impl LocaleInfo {
+    pub const fn new(id: &'static str, tag: &'static str, label: &'static str, rtl: bool) -> Self {
+        Self { id, tag, label, rtl }
+    }
+
+    pub const fn id(&self) -> &'static str {
+        self.id
+    }
+
+    pub const fn tag(&self) -> &'static str {
+        self.tag
+    }
+
+    pub const fn label(&self) -> &'static str {
+        self.label
+    }
+
+    pub const fn rtl(&self) -> bool {
+        self.rtl
+    }
+}
+
+/// One locale's messages: every present message concatenated into `text`, and `spans` holding
+/// a little-endian `(start, len)` pair of `u32`s per key, `start = u32::MAX` where the locale has
+/// no message for the key.
+///
+/// A locale's messages are in the program ([`Messages::new`]) or come at run time
+/// ([`Messages::later`], [`Catalog::load_json`]): a web build keeps only the source locale's in
+/// its module and fetches the one a page shows.
+#[derive(Debug)]
+pub struct Messages {
+    embedded: Option<(&'static str, &'static [u8])>,
+    loaded: OnceLock<(&'static str, &'static [u8])>,
+}
+
+impl Messages {
+    pub const fn new(text: &'static str, spans: &'static [u8]) -> Self {
+        Self { embedded: Some((text, spans)), loaded: OnceLock::new() }
+    }
+
+    /// A locale whose messages come at run time: until then it has none, so every lookup falls
+    /// back to the source locale.
+    pub const fn later() -> Self {
+        Self { embedded: None, loaded: OnceLock::new() }
+    }
+
+    /// Whether the messages are here: in the program, or loaded.
+    pub fn present(&self) -> bool {
+        self.embedded.is_some() || self.loaded.get().is_some()
+    }
+
+    /// The message for key index `key`, or `None` when this locale lacks it.
+    pub fn get(&self, key: usize) -> Option<&'static str> {
+        let (text, spans) = self.embedded.or_else(|| self.loaded.get().copied())?;
+        let at = key.checked_mul(8)?;
+        let end = at.checked_add(8)?;
+        let span = spans.get(at..end)?;
+
+        let start = u32::from_le_bytes([span[0], span[1], span[2], span[3]]);
+        if start == u32::MAX {
+            return None;
+        }
+        let len = u32::from_le_bytes([span[4], span[5], span[6], span[7]]);
+        let text_end = start.checked_add(len)?;
+        text.get(start as usize..text_end as usize)
+    }
+
+    /// Publishes an owned `(text, spans)` table at most once, giving the buffers `'static`
+    /// lifetime only for the single winning initializer and dropping them otherwise.
+    fn publish_owned(&self, text: Box<str>, spans: Box<[u8]>) -> bool {
+        self.publish_with(move || {
+            let text: &'static str = Box::leak(text);
+            let spans: &'static [u8] = Box::leak(spans);
+            (text, spans)
+        })
+    }
+
+    /// Initializes `self.loaded` at most once. Only the single winning caller invokes `init`; any
+    /// concurrent loser or already-embedded locale drops `init` without running it.
+    fn publish_with(&self, init: impl FnOnce() -> (&'static str, &'static [u8])) -> bool {
+        if self.embedded.is_some() {
+            return false;
+        }
+        let mut published = false;
+        self.loaded.get_or_init(|| {
+            published = true;
+            init()
+        });
+        published
+    }
+}
+
+/// The error for a locale index the catalog doesn't have (a cold path of the loaders).
+#[cold]
+#[inline(never)]
+fn no_locale(locale: usize) -> String {
+    format!("no locale {locale}")
+}
+
+/// The error for a run-time span table whose length doesn't match the catalog's key count.
+#[cold]
+#[inline(never)]
+fn span_table_mismatch(bytes: usize, keys: usize) -> String {
+    format!("the span table has {bytes} bytes, the catalog has {keys} keys")
+}
+
+/// Normalizes a BCP 47 tag to lowercase `-`-separated subtags, treating `_` as `-` and
+/// skipping surrounding whitespace or empty segments.
+pub(crate) fn normalize_tag(tag: &str) -> String {
+    let trimmed = tag.trim();
+    let mut out = String::with_capacity(trimmed.len());
+    for segment in trimmed.split(['-', '_']).filter(|s| !s.is_empty()) {
+        if !out.is_empty() {
+            out.push('-');
+        }
+        // ASCII-only lowercasing in place: non-ASCII bytes stay as they are.
+        let start = out.len();
+        out.push_str(segment);
+        out[start..].make_ascii_lowercase();
+    }
+    out
+}
+
+/// Returns the immediate BCP 47 parent of a normalized (`-`-separated, lowercase) tag by dropping
+/// the trailing subtag and any trailing single-character BCP 47 singleton subtags (RFC 4647 §3.4).
+fn parent_tag(tag: &str) -> Option<&str> {
+    let (mut prefix, _) = tag.rsplit_once('-')?;
+    loop {
+        let last = prefix.rsplit_once('-').map_or(prefix, |(_, tail)| tail);
+        if last.len() != 1 {
+            return Some(prefix);
+        }
+        prefix = prefix.rsplit_once('-')?.0;
+    }
+}
+
+/// Computes each locale's immediate fallback parent index within `tags`.
+///
+/// Locale `0` is the source locale and terminates every chain (`None`). Every other locale walks
+/// its BCP 47 parent tags (`zh-Hant-HK` -> `zh-Hant` -> `zh`) until it matches a catalog locale
+/// (case- and separator-insensitively), or falls back to source locale `0`.
+///
+/// Because every matched parent has a strictly shorter normalized BCP 47 tag than its child and
+/// locale `0` has no parent, the resulting links are strictly acyclic.
+pub(crate) fn fallback_parents<'a>(tags: impl IntoIterator<Item = &'a str>) -> Box<[Option<usize>]> {
+    let normalized: Vec<String> = tags.into_iter().map(normalize_tag).collect();
+    let mut first_index: HashMap<&str, usize> = HashMap::with_capacity(normalized.len());
+    for (idx, tag) in normalized.iter().enumerate() {
+        if !tag.is_empty() {
+            first_index.entry(tag.as_str()).or_insert(idx);
+        }
+    }
+
+    normalized
+        .iter()
+        .enumerate()
+        .map(|(idx, tag)| {
+            if idx == 0 {
+                return None;
+            }
+            let mut candidate = tag.as_str();
+            while let Some(parent) = parent_tag(candidate) {
+                if let Some(&parent_idx) = first_index.get(parent) {
+                    return Some(parent_idx);
+                }
+                candidate = parent;
+            }
+            Some(0)
+        })
+        .collect()
+}
+
+/// Yields `locale` followed by its BCP 47 ancestors ending at source locale `0`, or nothing for
+/// an empty catalog. Out-of-bounds `locale` indices fall back directly to `0` when non-empty.
+pub(crate) struct FallbackChain<'a> {
+    parents: &'a [Option<usize>],
+    next: Option<usize>,
+    remaining: usize,
+}
+
+impl<'a> FallbackChain<'a> {
+    pub(crate) fn new(parents: &'a [Option<usize>], locale: usize) -> Self {
+        let next = if parents.is_empty() {
+            None
+        } else if locale < parents.len() {
+            Some(locale)
+        } else {
+            Some(0)
+        };
+        Self { parents, next, remaining: parents.len() }
+    }
+}
+
+impl Iterator for FallbackChain<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        let current = self.next?;
+        if self.remaining == 0 {
+            self.next = None;
+            return None;
+        }
+        self.remaining -= 1;
+        self.next = self.parents.get(current).copied().flatten();
+        Some(current)
+    }
+}
+
+/// The messages for `keys` concatenated, and a `(start, len)` little-endian `u32` pair per key,
+/// `start = u32::MAX` for a key `message` has none for: a locale's blob, made the same way at
+/// build time (`codegen`) and at run time (`Catalog::load_json`). When `message` lacks a key and
+/// `isolate` returns an LTR fallback message for an RTL locale, the fallback is stored between LRI
+/// and PDI (`\u{2066}...\u{2069}`) so LTR text renders in order inside an RTL row.
+pub(crate) fn blob<'m, 's>(
+    keys: &[&str],
+    message: impl Fn(&str) -> Option<&'m str>,
+    isolate: impl Fn(&str) -> Option<&'s str>,
+) -> (String, Vec<u8>) {
+    let mut text = String::new();
+    let mut spans = Vec::with_capacity(keys.len() * 8);
+    for key in keys {
+        let (start, len) = if let Some(message) = message(key) {
+            let start = text.len() as u32;
+            text.push_str(message);
+            (start, message.len() as u32)
+        } else if let Some(fallback) = isolate(key) {
+            let start = text.len() as u32;
+            text.push('\u{2066}');
+            text.push_str(fallback);
+            text.push('\u{2069}');
+            (start, (text.len() - start as usize) as u32)
+        } else {
+            (u32::MAX, 0)
+        };
+        spans.extend_from_slice(&start.to_le_bytes());
+        spans.extend_from_slice(&len.to_le_bytes());
+    }
+    (text, spans)
+}
+
+/// Resolves the LTR fallback message to isolate with LRI/PDI (`\u{2066}...\u{2069}`) for a missing
+/// `key` in an RTL locale, walking `ancestors` in BCP 47 parent order.
+///
+/// Returns `None` (leaving the key absent in the locale's blob so runtime lookup walks the parent
+/// chain) when:
+/// - `key` is a non-`other` plural category covered by the locale's own `base.other`,
+/// - an RTL ancestor provides `key` (same direction: `RTL -> RTL` needs no LRI/PDI isolation),
+/// - for a plural key, an RTL ancestor provides the winning form (or any form of `base` when
+///   resolving `base.other`, so baking an LTR `other` does not shadow the RTL ancestor's forms),
+/// - an LTR ancestor covers a missing non-`other` plural category via `base.other` (handled by the
+///   isolated `base.other` slot), or
+/// - no ancestor defines the key.
+pub(crate) fn resolve_rtl_fallback<'m, 's>(
+    key: &str,
+    plurals: &[&str],
+    own: &impl Fn(&str) -> Option<&'m str>,
+    ancestors: impl Iterator<Item = usize>,
+    is_rtl: impl Fn(usize) -> bool,
+    ancestor_message: impl Fn(usize, &str) -> Option<&'s str>,
+) -> Option<&'s str> {
+    if let Some((base, category)) = plural_key(key, plurals) {
+        if category != PluralCategory::Other {
+            let other_key = [base, ".", PluralCategory::Other.suffix()].concat();
+            if own(&other_key).is_some() {
+                return None;
+            }
+            for anc in ancestors {
+                if let Some(msg) = ancestor_message(anc, key) {
+                    return (!is_rtl(anc)).then_some(msg);
+                }
+                if ancestor_message(anc, &other_key).is_some() {
+                    return None;
+                }
+            }
+            return None;
+        }
+        for anc in ancestors {
+            if is_rtl(anc) {
+                if ancestor_message(anc, key).is_some() || ancestor_has_any_plural_form(anc, base, &ancestor_message) {
+                    return None;
+                }
+            } else if let Some(msg) = ancestor_message(anc, key) {
+                return Some(msg);
+            }
+        }
+        return None;
+    }
+
+    for anc in ancestors {
+        if let Some(msg) = ancestor_message(anc, key) {
+            return (!is_rtl(anc)).then_some(msg);
+        }
+    }
+    None
+}
+
+fn plural_key<'a>(key: &'a str, plurals: &[&str]) -> Option<(&'a str, PluralCategory)> {
+    let (base, suffix) = key.rsplit_once('.')?;
+    let category = PluralCategory::ALL.iter().copied().find(|c| c.suffix() == suffix)?;
+    find(plurals, base)?;
+    Some((base, category))
+}
+
+fn ancestor_has_any_plural_form<'s>(
+    anc: usize,
+    base: &str,
+    ancestor_message: &impl Fn(usize, &str) -> Option<&'s str>,
+) -> bool {
+    let mut key = String::with_capacity(base.len() + 6);
+    key.push_str(base);
+    key.push('.');
+    let prefix_len = key.len();
+    PluralCategory::ALL.iter().any(|c| {
+        key.truncate(prefix_len);
+        key.push_str(c.suffix());
+        ancestor_message(anc, &key).is_some()
+    })
+}
+
+/// Everything `codegen::generate` emits, in one static.
+#[derive(Debug)]
+pub struct Catalog {
+    keys: &'static [&'static str],
+    plurals: &'static [&'static str],
+    plural_forms: &'static [[u32; 6]],
+    locales: &'static [LocaleInfo],
+    messages: &'static [Messages],
+    parents: OnceLock<Box<[Option<usize>]>>,
+}
+
+impl Catalog {
+    pub const fn new(
+        keys: &'static [&'static str],
+        plurals: &'static [&'static str],
+        plural_forms: &'static [[u32; 6]],
+        locales: &'static [LocaleInfo],
+        messages: &'static [Messages],
+    ) -> Self {
+        Self { keys, plurals, plural_forms, locales, messages, parents: OnceLock::new() }
+    }
+
+    pub const fn keys(&self) -> &'static [&'static str] {
+        self.keys
+    }
+
+    pub const fn locales(&self) -> &'static [LocaleInfo] {
+        self.locales
+    }
+
+    pub(crate) fn messages(&self, locale: usize) -> Option<&'static Messages> {
+        self.messages.get(locale)
+    }
+
+    fn parents(&self) -> &[Option<usize>] {
+        self.parents.get_or_init(|| fallback_parents(self.locales.iter().map(LocaleInfo::tag)))
+    }
+
+    /// Walks `locale` followed by its BCP 47 parent chain in this catalog, ending at source
+    /// locale `0`.
+    pub(crate) fn fallback_chain(&self, locale: usize) -> FallbackChain<'_> {
+        FallbackChain::new(self.parents(), locale)
+    }
+
+    /// Whether `locale`'s messages are here (in the program, or loaded).
+    pub fn present(&self, locale: usize) -> bool {
+        self.messages.get(locale).is_some_and(Messages::present)
+    }
+
+    /// Fills a locale the build left for run time (`Messages::later`) from its messages as one
+    /// JSON object of key to message (the locale's layers merged, a later layer winning). Keys
+    /// the program doesn't have are skipped, and a key the object lacks falls back through its
+    /// BCP 47 parent locales to the source locale. A locale that's here already is left as it is.
+    pub fn load_json(&self, locale: usize, json: &str) -> Result<(), String> {
+        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
+        if messages.present() { return Ok(()); }
+        let (text, spans) = self.parse_json(locale, json)?;
+        messages.publish_owned(text, spans);
+        Ok(())
+    }
+
+    fn parse_json(&self, locale: usize, json: &str) -> Result<(Box<str>, Box<[u8]>), String> {
+        let serde_json::Value::Object(map) = serde_json::from_str(json).map_err(|e| e.to_string())? else {
+            return Err("not a JSON object".into());
+        };
+        // As the build makes a right-to-left locale's blob: only isolate a missing key's fallback
+        // with LRI/PDI when the resolved ancestor in its BCP 47 parent chain is LTR.
+        let own = |key: &str| map.get(key).and_then(serde_json::Value::as_str);
+        let is_rtl = self.locales.get(locale).is_some_and(LocaleInfo::rtl);
+        let (text, spans) = blob(self.keys, own, |key| {
+            if !is_rtl {
+                return None;
+            }
+            resolve_rtl_fallback(
+                key,
+                self.plurals,
+                &own,
+                self.fallback_chain(locale).skip(1),
+                |anc| self.locales.get(anc).is_some_and(LocaleInfo::rtl),
+                |anc, k| find(self.keys, k).and_then(|idx| self.messages.get(anc)?.get(idx)),
+            )
+        });
+        Ok((text.into_boxed_str(), spans.into_boxed_slice()))
+    }
+
+    /// Fills a locale the build left for run time (`Messages::later`) from the blob the build
+    /// wrote for it (`codegen::generate_later`: `<id>.txt` and `<id>.spans`), with nothing to
+    /// parse. The blob must come from the same build as the program: its span table has one
+    /// entry per key, and one of another length is refused. A locale that's here already is left
+    /// as it is.
+    pub fn load_blob(&self, locale: usize, text: &'static str, spans: &'static [u8]) -> Result<(), String> {
+        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
+        if messages.present() { return Ok(()); }
+        if spans.len() != self.keys.len() * 8 {
+            return Err(span_table_mismatch(spans.len(), self.keys.len()));
+        }
+        messages.publish_with(|| (text, spans));
+        Ok(())
+    }
+
+    /// The key index for each CLDR category of a plural base, in [`crate::PluralCategory`] order.
+    pub(crate) fn plural_forms(&self, key: PluralKey) -> [Option<usize>; 6] {
+        let forms = self.plural_forms.get(key.0 as usize).copied().unwrap_or([u32::MAX; 6]);
+        forms.map(|k| (k != u32::MAX).then_some(k as usize))
+    }
+
+    pub(crate) fn plural_name(&self, key: PluralKey) -> &'static str {
+        self.plurals.get(key.0 as usize).copied().unwrap_or("")
+    }
+}
+
+/// A message key: an index into the catalog's sorted key list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Key(pub(crate) u32);
+
+impl Key {
+    /// The key called `name` in `keys`, the generated sorted key list. Called in a `const`, a name
+    /// missing from the catalog fails the build.
+    #[track_caller]
+    pub const fn named(keys: &[&str], name: &str) -> Key {
+        match find(keys, name) {
+            Some(index) => Key(index as u32),
+            None => panic!("unknown i18n key"),
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// A plural base: `base` names the messages `base.one`, `base.other` and the locale's other
+/// CLDR categories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PluralKey(pub(crate) u32);
+
+impl PluralKey {
+    /// The plural base `name` in `plurals`, the generated sorted base list. Called in a `const`,
+    /// a base without `.one` and `.other` messages fails the build.
+    #[track_caller]
+    pub const fn named(plurals: &[&str], name: &str) -> PluralKey {
+        match find(plurals, name) {
+            Some(index) => PluralKey(index as u32),
+            None => panic!("unknown i18n plural key"),
+        }
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<LocaleInfo>() <= 56);
+    assert!(core::mem::size_of::<Key>() == 4);
+    assert!(core::mem::size_of::<PluralKey>() == 4);
+};
+
+/// Binary search for `name` in byte-sorted `keys`, usable in `const`.
+pub const fn find(keys: &[&str], name: &str) -> Option<usize> {
+    let (mut lo, mut hi) = (0, keys.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        match compare(keys[mid].as_bytes(), name.as_bytes()) {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
+
+const fn compare(a: &[u8], b: &[u8]) -> Ordering {
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] < b[i] {
+            return Ordering::Less;
+        }
+        if a[i] > b[i] {
+            return Ordering::Greater;
+        }
+        i += 1;
+    }
+    if a.len() < b.len() {
+        return Ordering::Less;
+    }
+    if a.len() > b.len() {
+        return Ordering::Greater;
+    }
+    Ordering::Equal
+}
+
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod tests;

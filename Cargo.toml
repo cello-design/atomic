@@ -1,0 +1,78 @@
+[package]
+name = "atomic"
+version = "0.1.1"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Native GPU design app for graphics, components, and motion built on plain files with a built-in MCP server"
+repository = "https://github.com/cello-design/atomic"
+homepage = "https://atomic.cello.design"
+readme = "README.md"
+keywords = ["design", "vector", "gpu", "mcp", "wgpu"]
+categories = ["graphics", "gui", "development-tools"]
+
+# Standalone: not a member of the parent flatbed package.
+[workspace]
+exclude = ["deps/rune"]
+
+[[bin]]
+name = "atomic"
+path = "src/main.rs"
+
+[dependencies]
+parley = { version = "0.12", default-features = false, features = ["std"] }
+skrifa = "0.50"
+taffy = {version="0.15.0",default-features=false,features=["std","taffy_tree","flexbox"]}
+sha2 = "0.10.9"
+uuid = {version = "1", features = ["v4"]}
+half = "2.7"
+naga = {version="30", features=["wgsl-in"]}
+vello = {version="0.12.1", default-features=false, features=["wgpu"]}
+pollster = "0.4"
+wgpu = { version = "~30.0.1", default-features = false, features = ["wgsl"] }
+image = { version = "0.25", default-features = false, features = ["png","webp","jpeg","gif"] }
+vello_cpu = { version = "0.5", default-features = false, features = ["std","u8_pipeline"] }
+slotmap = { version = "1", features = ["serde"] }
+kurbo = "0.13"
+roxmltree = "0.21"
+rfd = "0.17"
+# Vendored MIT anomalyco/rune checkout for standalone offline builds.
+# No "embedded-fonts": Atomic registers its own families (`lettering::rune_fonts`), so Rune's
+# fallback Inter faces would only add bytes. "tooling" stays: `--headless-png` drives `--snap`.
+rune = { path = "deps/rune/crates/rune", default-features = false, features = [
+    "accessibility",
+    "png",
+    "tooling",
+] }
+serde = { version = "1", features = ["derive"] }
+# preserve_order keeps style.json keys in file order, like Python's dict in tools/style.py.
+serde_json = { version = "1", features = ["preserve_order","float_roundtrip"] }
+
+# Cargo does not inherit Rune's patches; these mirror rune-music/Cargo.toml (all vendored, offline).
+[patch.crates-io]
+wgpu-hal = { path = "deps/rune/vendor/wgpu-hal" }
+naga = { path = "deps/rune/vendor/naga" }
+winit = { path = "deps/rune/vendor/winit" }
+sctk-adwaita = { path = "deps/rune/vendor/sctk-adwaita" }
+parley_engine = { path = "deps/rune/vendor/parley_engine" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package.atomic]
+opt-level = 1
+
+# Strip symbol tables from the shipped binary. LTO stays off so release links stay quick.
+[profile.release]
+strip = "symbols"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# This snapshot enables wgpu/metal unconditionally on Apple targets.
+rune = { path = "deps/rune/crates/rune", default-features = false, features = ["metal-backend"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "~30.0.1", default-features = false, features = ["vulkan","dx12"] }
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+embed-resource = "3.0.12"
