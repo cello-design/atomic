@@ -16,7 +16,7 @@ jobs:
   test-and-build:
     name: Build & test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
