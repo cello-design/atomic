@@ -453,8 +453,10 @@ pub(in crate::view) struct Canvas {
     pub(in crate::view) doc: Option<Board>,
     /// `board.json` as last read or written here. `doc` differs from it only by unsaved edits.
     base: Board,
-    /// What the last save wrote when it couldn't get the lock.
-    unlocked: Option<Board>,
+    /// The last save couldn't get the lock. The edit stays here and `retry` saves it.
+    waiting: bool,
+    /// Closing was already held back once for the waiting edit.
+    held_close: bool,
     root: Option<PathBuf>,
     error: Option<String>,
     /// `board.json` could not be read, so `doc` is a stand-in that nobody has edited yet.
@@ -541,15 +543,15 @@ impl Canvas {
     fn persist(&mut self, placed: &[String]) -> Option<(Board, Board)> {
         self.bump();
         let (root, doc) = (self.root.as_ref()?, self.doc.as_ref()?);
-        // An agent reads and writes the board under this lock. After half a second the edit is
-        // saved anyway, so it is never dropped.
-        let lock = crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy").ok();
-        // Nobody wrote over the last save without the lock, so it counts after all.
-        if let Some(wrote) = self.unlocked.take_if(|_| lock.is_some())
-            && moodboard::load(root).is_ok_and(|disk| disk == wrote)
-        {
-            self.base = wrote;
-        }
+        // An agent reads and writes the board under this lock. Saving without it can lose an edit
+        // as soon as there are two, so the edit waits here instead.
+        let lock = crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy");
+        self.waiting = lock.is_err();
+        self.held_close &= self.waiting;
+        let Ok(_lock) = lock else {
+            self.error = Some("Waiting for an agent to finish saving".into());
+            return None;
+        };
         let saved = match moodboard::save_over(root, &self.base, doc, placed) {
             Ok(saved) => saved,
             Err(err) => {
@@ -562,19 +564,45 @@ impl Canvas {
             "Yours was kept. Copy in .atomic-history/conflicts. An item you changed was also changed outside this window.".into()
         });
         let repaired = std::mem::take(&mut self.damaged);
-        // Without the lock an agent may still write over this save. Keeping the older base lets
-        // the next reload merge the two.
-        self.unlocked = lock.is_none().then(|| saved.board.clone());
-        let base = match (&lock, &saved.theirs) {
-            (Some(_), _) => saved.board.clone(),
-            (None, Some(theirs)) => theirs.clone(),
-            (None, None) => self.base.clone(),
-        };
-        let started = std::mem::replace(&mut self.base, base);
+        let started = std::mem::replace(&mut self.base, saved.board.clone());
         self.doc = Some(saved.board);
         self.drop_gone();
         // Undo must not bring back the stand-in for a file that has since been repaired.
         saved.theirs.filter(|_| !repaired).map(|theirs| (started, theirs))
+    }
+    /// Saves an edit that was waiting for the lock. Runs from the poll, so it never waits itself.
+    fn retry(&mut self) -> bool {
+        if !self.waiting || self.gesture.is_some() || self.editing.is_some() {
+            return false;
+        }
+        let Some(root) = &self.root else { return false; };
+        if crate::pack::SaveLock::try_once(&root.join(".atomic-history")).is_err() {
+            return false;
+        }
+        self.save_waiting();
+        true
+    }
+    /// Whatever landed with the edit is its own undo step.
+    fn save_waiting(&mut self) {
+        let mine = self.doc.clone();
+        if self.persist(&[]).is_some()
+            && let Some(mine) = mine
+        {
+            self.push_undo(Undo::Outside(mine));
+        }
+    }
+    /// Before this board goes away. An edit that still can't be saved is kept as a copy. False
+    /// when not even that worked.
+    fn leave(&mut self) -> bool {
+        if self.waiting {
+            self.save_waiting();
+        }
+        if !self.waiting {
+            return true;
+        }
+        let (Some(root), Some(doc)) = (&self.root, &self.doc) else { return true; };
+        serde_json::to_vec_pretty(doc)
+            .is_ok_and(|bytes| crate::reconcile::keep_copy(root, "unsaved", "board.json", &bytes).is_ok())
     }
     /// Saves the change made since `before` as one undo step. Anything that landed with it is its
     /// own step below, so undoing the change keeps it.
@@ -634,6 +662,9 @@ impl Canvas {
         if self.doc.is_none() || self.gesture.is_some() || self.editing.is_some() {
             return false;
         }
+        if self.waiting {
+            return self.retry();
+        }
         let stamp = disk_stamp(&root);
         if stamp == self.disk_stamp {
             return false;
@@ -643,6 +674,9 @@ impl Canvas {
     }
 
     fn apply_reload(&mut self, stamp: (u64, u128), next: Board) -> bool {
+        if self.waiting {
+            return self.retry();
+        }
         self.disk_stamp = stamp;
         if !self.damaged
             && let Some(mine) = self.doc.clone().filter(|doc| *doc != self.base)
@@ -755,6 +789,30 @@ pub(super) fn open(e: &mut editor::Editor) {
     sync(e);
 }
 
+/// Saves an edit that waited for an agent, on whichever tab the window shows.
+pub(super) fn retry_save(s: &mut State) -> bool {
+    s.editor.board.retry()
+}
+
+/// False holds the window open: an edit is still waiting for an agent. Closing again closes it
+/// and keeps the edit as a copy, so a lock nobody lets go of can't trap the window.
+pub(super) fn ready_to_close(s: &mut State) -> bool {
+    let b = &mut s.editor.board;
+    if b.waiting {
+        b.save_waiting();
+    }
+    if !b.waiting || (b.held_close && b.leave()) {
+        return true;
+    }
+    b.held_close = true;
+    status(
+        s,
+        "Moodboard edit not saved yet. Close again to keep a copy in .atomic-history/unsaved",
+        Tone::Bad,
+    );
+    false
+}
+
 /// Auto-place new references and fit image heights once previews are known. Runs from the
 /// poll loop only while the Moodboard tab is showing references.
 pub(super) fn tick(s: &mut State) -> bool {
@@ -769,6 +827,7 @@ fn sync(e: &mut editor::Editor) -> bool {
     let root = board_root(&e.file);
     let mut changed = false;
     if e.board.root != root {
+        e.board.leave();
         let keep_view = (e.board.zoom, e.board.viewport, e.board.strip, e.board.rev);
         e.board = Canvas::default();
         (e.board.zoom, e.board.viewport, e.board.strip, e.board.rev) = keep_view;
@@ -2920,16 +2979,15 @@ mod tests {
         undo(&mut b);
         assert!(!on_disk(&theirs) && on_disk(&first));
 
-        // An agent that wrote over a save made without the lock doesn't take my edit with it.
+        // An edit made while an agent saves waits for it, and both are kept.
         let stale = moodboard::load(&dir).unwrap();
         let lock = crate::pack::SaveLock::acquire(&dir.join(".atomic-history"), "busy").unwrap();
         let mine = edit(&mut b);
-        assert!(on_disk(&mine));
+        assert!(!on_disk(&mine) && b.waiting && b.error.is_some());
         let mut board = stale;
         let note = board.add_sticky(500., 0., STICKY_COLORS[2]);
         moodboard::save(&dir, &board).unwrap();
         drop(lock);
-        b.disk_stamp = (0, 0);
         assert!(b.reload_from_disk());
         assert!(on_disk(&mine) && on_disk(&note));
         assert_eq!(b.doc, Some(moodboard::load(&dir).unwrap()));
@@ -2945,6 +3003,89 @@ mod tests {
         assert!(!on_disk(&theirs));
         let kept = std::fs::read_dir(dir.join(".atomic-history/conflicts")).unwrap().flatten().next().unwrap();
         assert!(std::fs::read_to_string(kept.path()).unwrap().contains(&theirs));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two edits saved while an agent holds the lock, then the agent writes the board it read first.
+    #[test]
+    fn edits_made_while_an_agent_saves_are_all_kept() {
+        for edits in [1, 2, 3] {
+            let dir = std::env::temp_dir().join(format!("atomic-board-wait-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut b = Canvas { doc: Some(Board::default()), root: Some(dir.clone()), ..Default::default() };
+            let lock = crate::pack::SaveLock::acquire(&dir.join(".atomic-history"), "busy").unwrap();
+            let mut agent = moodboard::load(&dir).unwrap();
+            let mut ids = vec![];
+            for n in 0..edits {
+                let before = b.doc.clone().unwrap();
+                ids.push(b.doc.as_mut().unwrap().add_sticky(n as f32 * 300., 0., STICKY_COLORS[0]));
+                b.commit(before);
+            }
+            ids.push(agent.add_sticky(900., 900., STICKY_COLORS[1]));
+            moodboard::save(&dir, &agent).unwrap();
+            drop(lock);
+            b.reload_from_disk();
+            assert!(!b.waiting && b.error.is_none());
+            let disk = moodboard::load(&dir).unwrap();
+            let kept: Vec<bool> = ids.iter().map(|id| disk.kind(id).is_some()).collect();
+            assert_eq!(kept, vec![true; edits + 1]);
+            assert_eq!(b.doc, Some(disk));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A waiting edit is saved from another tab, on close, or kept as a copy.
+    #[test]
+    fn a_waiting_edit_survives_leaving_the_board() {
+        let dir = std::env::temp_dir().join(format!("atomic-board-leave-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State::new(Document::new(&dir.join("style.json"), editorial_warm()), true);
+        editor::open(&mut s, dir.join("atomic.json")).unwrap();
+        s.saved = Some(s.doc.pack.clone());
+        s.editor.changed = false;
+        workspace::switch(&mut s, workspace::Tab::Mood);
+        let hold = || crate::pack::SaveLock::acquire(&dir.join(".atomic-history"), "busy").unwrap();
+        let add = |s: &mut State| {
+            let b = &mut s.editor.board;
+            let before = b.doc.clone().unwrap();
+            let id = b.doc.as_mut().unwrap().add_sticky(0., 0., STICKY_COLORS[0]);
+            b.commit(before);
+            assert!(b.waiting);
+            id
+        };
+        let on_disk = |id: &str| moodboard::load(&dir).unwrap().kind(id).is_some();
+
+        // Another tab is showing when the agent finishes. The shared poll saves the edit.
+        let lock = hold();
+        let first = add(&mut s);
+        workspace::switch(&mut s, workspace::Tab::Design);
+        let mut sched = editor::scheduler::FrameScheduler::default();
+        let mut poll = |s: &mut State| {
+            s.editor.next_disk_check = 0.;
+            let vis = editor::scheduler::Visibility::from_state(s);
+            project::poll_external_sync(s, 1., &mut Tx::default(), false, vis, &mut sched);
+        };
+        poll(&mut s);
+        assert!(!on_disk(&first) && s.editor.board.waiting);
+        drop(lock);
+        poll(&mut s);
+        assert!(on_disk(&first) && !s.editor.board.waiting);
+
+        // The agent finishes before the window closes.
+        let lock = hold();
+        let second = add(&mut s);
+        drop(lock);
+        assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close && on_disk(&second));
+
+        // It doesn't: the first close is held back, the next one keeps a copy.
+        let lock = hold();
+        let third = add(&mut s);
+        assert!(!editor::save_before_restart(&mut s) && s.tone == Tone::Bad);
+        assert!(!dir.join(".atomic-history/unsaved").exists());
+        assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close && !on_disk(&third));
+        let kept = std::fs::read_dir(dir.join(".atomic-history/unsaved")).unwrap().flatten().next().unwrap();
+        assert!(std::fs::read_to_string(kept.path()).unwrap().contains(&third));
+        drop(lock);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

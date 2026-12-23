@@ -656,10 +656,12 @@ pub(super) fn poll_external_sync(
     use editor::scheduler::{Owner, Region, ScheduledTask, WakeReason, PARKED_EXTERNAL_POLL_SECS};
     let disk_changed = refresh::collect(s);
     let due = t >= s.editor.next_disk_check;
+    let mut saved_board = false;
     if due {
         s.editor.next_disk_check = t + if parked { PARKED_EXTERNAL_POLL_SECS } else { 0.35 };
         // Activity notifications must never starve the artwork check.
         refresh::request(s);
+        saved_board = board::retry_save(s);
     }
     let next = if s.refresh.in_flight() { (t + 0.04).min(s.editor.next_disk_check) }
                else { s.editor.next_disk_check };
@@ -671,6 +673,7 @@ pub(super) fn poll_external_sync(
         deadline: None,
     }, vis);
     if !due { return disk_changed; }
+    if saved_board { return true; }
 
     // 1. Live-refresh Home screen Recents + Agent builds when an agent adds a project via MCP/CLI.
     if home::sync_recents_if_changed(s) {

@@ -7819,7 +7819,7 @@ fn busy(s: &mut State) -> bool {
 }
 /// Saves this tab if it has unsaved work. False means it must stay open.
 pub(super) fn save_before_restart(s: &mut State) -> bool {
-    if busy(s) {return false;}
+    if busy(s) || !board::ready_to_close(s) {return false;}
     if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {return true;}
     save(s);
     !s.dirty() && !s.editor.changed
@@ -7829,6 +7829,7 @@ pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
     use rune::CloseResponse::*;
     if busy(s) {return Defer;}
     if crate::headless::may_discard(s.tab_id) {return Close;}
+    if !board::ready_to_close(s) {return Defer;}
     let name=s.editor.file.parent().map(file_name).unwrap_or_default();
     if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {
         return Close;

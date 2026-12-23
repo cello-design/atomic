@@ -30,7 +30,18 @@ pub(super) fn reload(e: &mut editor::Editor) {
         Ok(disk) => {
             // Edits that could not be saved yet stay.
             let g = match (&e.flow_base, &e.flow_cache) {
-                (Some(base), Some(mine)) if mine != base => crate::journey::merge(base, mine, &disk).0,
+                (Some(base), Some(mine)) if mine != base => {
+                    let (merged, clash) = crate::journey::merge(base, mine, &disk);
+                    // The next save starts from `disk`, so this is the only time the clash shows.
+                    if clash
+                        && let Err(err) = std::fs::read(root.join("flow.json"))
+                            .and_then(|bytes| crate::reconcile::keep_copy(root, "conflicts", "flow.json", &bytes))
+                    {
+                        eprintln!("Could not keep a copy of flow.json: {err}");
+                        return;
+                    }
+                    merged
+                }
                 _ => disk.clone(),
             };
             e.flow_base = Some(disk);
@@ -807,6 +818,34 @@ fn saving_the_flow_keeps_what_an_agent_saved() {
     let kept = std::fs::read_dir(root.join(".atomic-history/damaged")).unwrap().flatten().next().unwrap();
     assert_eq!(std::fs::read(kept.path()).unwrap(), b"{bad");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Both rename the same step while my save is waiting, and I come back to the tab before the next save.
+#[cfg(test)]
+#[test]
+fn a_reload_keeps_a_copy_of_the_agents_change() {
+    for come_back in [false, true] {
+        let mut s = latency::identity();
+        let root = std::env::temp_dir().join(format!("atomic-flow-reload-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        s.editor.file = root.join("atomic.json");
+        workspace::switch(&mut s, workspace::Tab::Flows);
+        add_node(&mut s, FlowNodeKind::Note);
+        let lock = crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy").unwrap();
+        s.editor.flow_cache.as_mut().unwrap().nodes[0].title = "Mine".into();
+        save_flow_state(&mut s, "");
+        assert_eq!(s.tone, Tone::Bad);
+        let mut theirs = crate::journey::load_flow(&root).unwrap();
+        theirs.nodes[0].title = "Agent".into();
+        crate::journey::save_flow_locked(&root, &theirs, &lock).unwrap();
+        drop(lock);
+        if come_back { reload(&mut s.editor); }
+        add_node(&mut s, FlowNodeKind::Note);
+        let title = crate::journey::load_flow(&root).unwrap().nodes[0].title.clone();
+        let copies = std::fs::read_dir(root.join(".atomic-history/conflicts")).map_or(0, |d| d.count());
+        assert_eq!((title.as_str(), copies), ("Mine", 1));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[cfg(test)]
