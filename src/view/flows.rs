@@ -30,7 +30,18 @@ pub(super) fn reload(e: &mut editor::Editor) {
         Ok(disk) => {
             // Edits that could not be saved yet stay.
             let g = match (&e.flow_base, &e.flow_cache) {
-                (Some(base), Some(mine)) if mine != base => crate::journey::merge(base, mine, &disk).0,
+                (Some(base), Some(mine)) if mine != base => {
+                    let (merged, clash) = crate::journey::merge(base, mine, &disk);
+                    // The next save starts from `disk`, so this is the only time the clash shows.
+                    if clash
+                        && let Err(err) = std::fs::read(root.join("flow.json"))
+                            .and_then(|bytes| crate::reconcile::keep_copy(root, "conflicts", "flow.json", &bytes))
+                    {
+                        eprintln!("Could not keep a copy of flow.json: {err}");
+                        return;
+                    }
+                    merged
+                }
                 _ => disk.clone(),
             };
             e.flow_base = Some(disk);
@@ -160,6 +171,7 @@ fn save_flow_state(s: &mut State, msg: &str) {
         Ok((flow, clash)) => {
             s.editor.flow_base = Some(flow.clone());
             s.editor.flow_cache = Some(flow);
+            s.editor.flow_held_close = false;
             s.status = if clash {
                 "Yours was kept. Copy in .atomic-history/conflicts. An item you changed was also changed outside this window.".into()
             } else {
@@ -172,6 +184,31 @@ fn save_flow_state(s: &mut State, msg: &str) {
             s.tone = Tone::Bad;
         }
     }
+}
+
+/// False holds the window open: a flow edit still can't be saved. Closing again closes it and
+/// keeps the edit as a copy.
+pub(super) fn ready_to_close(s: &mut State) -> bool {
+    let e = &s.editor;
+    let (Some(root), Some(mine)) = (e.file.parent().map(PathBuf::from), &e.flow_cache) else { return true; };
+    if *mine == e.flow_base.clone().unwrap_or_default() {
+        return true;
+    }
+    save_flow_state(s, "");
+    let e = &mut s.editor;
+    if e.flow_cache == e.flow_base {
+        return true;
+    }
+    if e.flow_held_close
+        && serde_json::to_vec_pretty(&e.flow_cache)
+            .is_ok_and(|bytes| crate::reconcile::keep_copy(&root, "unsaved", "flow.json", &bytes).is_ok())
+    {
+        return true;
+    }
+    e.flow_held_close = true;
+    s.status = "Flow edit not saved yet. Close again to keep a copy in .atomic-history/unsaved".into();
+    s.tone = Tone::Bad;
+    false
 }
 
 fn add_node(s: &mut State, kind: FlowNodeKind) {
@@ -806,6 +843,71 @@ fn saving_the_flow_keeps_what_an_agent_saved() {
     assert_eq!(crate::journey::load_flow(&root).unwrap().nodes.len(), 7);
     let kept = std::fs::read_dir(root.join(".atomic-history/damaged")).unwrap().flatten().next().unwrap();
     assert_eq!(std::fs::read(kept.path()).unwrap(), b"{bad");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Both rename the same step while my save is waiting, and I come back to the tab before the next save.
+#[cfg(test)]
+#[test]
+fn a_reload_keeps_a_copy_of_the_agents_change() {
+    for come_back in [false, true] {
+        let mut s = latency::identity();
+        let root = std::env::temp_dir().join(format!("atomic-flow-reload-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        s.editor.file = root.join("atomic.json");
+        workspace::switch(&mut s, workspace::Tab::Flows);
+        add_node(&mut s, FlowNodeKind::Note);
+        let lock = crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy").unwrap();
+        s.editor.flow_cache.as_mut().unwrap().nodes[0].title = "Mine".into();
+        save_flow_state(&mut s, "");
+        assert_eq!(s.tone, Tone::Bad);
+        let mut theirs = crate::journey::load_flow(&root).unwrap();
+        theirs.nodes[0].title = "Agent".into();
+        crate::journey::save_flow_locked(&root, &theirs, &lock).unwrap();
+        drop(lock);
+        if come_back { reload(&mut s.editor); }
+        add_node(&mut s, FlowNodeKind::Note);
+        let title = crate::journey::load_flow(&root).unwrap().nodes[0].title.clone();
+        let copies = std::fs::read_dir(root.join(".atomic-history/conflicts")).map_or(0, |d| d.count());
+        assert_eq!((title.as_str(), copies), ("Mine", 1));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A flow edit that waited for an agent is saved on close, or held once and then kept as a copy.
+#[cfg(test)]
+#[test]
+fn closing_keeps_a_flow_edit_that_could_not_be_saved() {
+    let mut s = latency::identity();
+    let root = std::env::temp_dir().join(format!("atomic-flow-close-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&root).unwrap();
+    s.editor.file = root.join("atomic.json");
+    s.saved = Some(s.doc.pack.clone());
+    s.editor.changed = false;
+    workspace::switch(&mut s, workspace::Tab::Flows);
+    let hold = || crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy").unwrap();
+    let on_disk = || crate::journey::load_flow(&root).unwrap().nodes.len();
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close);
+
+    // The agent finishes before the window closes.
+    let lock = hold();
+    add_node(&mut s, FlowNodeKind::Note);
+    assert_eq!(on_disk(), 0);
+    drop(lock);
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close);
+    assert_eq!(on_disk(), 1);
+
+    // It doesn't.
+    let lock = hold();
+    add_node(&mut s, FlowNodeKind::Note);
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Defer && s.tone == Tone::Bad);
+    assert!(!root.join(".atomic-history/unsaved").exists());
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close);
+    assert_eq!(on_disk(), 1);
+    let kept = std::fs::read_dir(root.join(".atomic-history/unsaved")).unwrap().flatten().next().unwrap();
+    let kept: JourneyGraph = serde_json::from_slice(&std::fs::read(kept.path()).unwrap()).unwrap();
+    assert_eq!(kept.nodes.len(), 2);
+    drop(lock);
     std::fs::remove_dir_all(root).unwrap();
 }
 
