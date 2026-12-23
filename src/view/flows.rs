@@ -171,6 +171,7 @@ fn save_flow_state(s: &mut State, msg: &str) {
         Ok((flow, clash)) => {
             s.editor.flow_base = Some(flow.clone());
             s.editor.flow_cache = Some(flow);
+            s.editor.flow_held_close = false;
             s.status = if clash {
                 "Yours was kept. Copy in .atomic-history/conflicts. An item you changed was also changed outside this window.".into()
             } else {
@@ -183,6 +184,31 @@ fn save_flow_state(s: &mut State, msg: &str) {
             s.tone = Tone::Bad;
         }
     }
+}
+
+/// False holds the window open: a flow edit still can't be saved. Closing again closes it and
+/// keeps the edit as a copy.
+pub(super) fn ready_to_close(s: &mut State) -> bool {
+    let e = &s.editor;
+    let (Some(root), Some(mine)) = (e.file.parent().map(PathBuf::from), &e.flow_cache) else { return true; };
+    if *mine == e.flow_base.clone().unwrap_or_default() {
+        return true;
+    }
+    save_flow_state(s, "");
+    let e = &mut s.editor;
+    if e.flow_cache == e.flow_base {
+        return true;
+    }
+    if e.flow_held_close
+        && serde_json::to_vec_pretty(&e.flow_cache)
+            .is_ok_and(|bytes| crate::reconcile::keep_copy(&root, "unsaved", "flow.json", &bytes).is_ok())
+    {
+        return true;
+    }
+    e.flow_held_close = true;
+    s.status = "Flow edit not saved yet. Close again to keep a copy in .atomic-history/unsaved".into();
+    s.tone = Tone::Bad;
+    false
 }
 
 fn add_node(s: &mut State, kind: FlowNodeKind) {
@@ -846,6 +872,43 @@ fn a_reload_keeps_a_copy_of_the_agents_change() {
         assert_eq!((title.as_str(), copies), ("Mine", 1));
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+/// A flow edit that waited for an agent is saved on close, or held once and then kept as a copy.
+#[cfg(test)]
+#[test]
+fn closing_keeps_a_flow_edit_that_could_not_be_saved() {
+    let mut s = latency::identity();
+    let root = std::env::temp_dir().join(format!("atomic-flow-close-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&root).unwrap();
+    s.editor.file = root.join("atomic.json");
+    s.saved = Some(s.doc.pack.clone());
+    s.editor.changed = false;
+    workspace::switch(&mut s, workspace::Tab::Flows);
+    let hold = || crate::pack::SaveLock::acquire(&root.join(".atomic-history"), "busy").unwrap();
+    let on_disk = || crate::journey::load_flow(&root).unwrap().nodes.len();
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close);
+
+    // The agent finishes before the window closes.
+    let lock = hold();
+    add_node(&mut s, FlowNodeKind::Note);
+    assert_eq!(on_disk(), 0);
+    drop(lock);
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close);
+    assert_eq!(on_disk(), 1);
+
+    // It doesn't.
+    let lock = hold();
+    add_node(&mut s, FlowNodeKind::Note);
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Defer && s.tone == Tone::Bad);
+    assert!(!root.join(".atomic-history/unsaved").exists());
+    assert!(editor::confirm_close(&mut s) == rune::CloseResponse::Close);
+    assert_eq!(on_disk(), 1);
+    let kept = std::fs::read_dir(root.join(".atomic-history/unsaved")).unwrap().flatten().next().unwrap();
+    let kept: JourneyGraph = serde_json::from_slice(&std::fs::read(kept.path()).unwrap()).unwrap();
+    assert_eq!(kept.nodes.len(), 2);
+    drop(lock);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(test)]

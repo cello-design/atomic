@@ -278,6 +278,8 @@ pub struct Editor {
     pub(super) flow_cache: Option<crate::journey::JourneyGraph>,
     /// `flow.json` as last read or written here, so a save can tell what others changed since.
     pub(super) flow_base: Option<crate::journey::JourneyGraph>,
+    /// Closing was already held back once for a flow edit that isn't saved yet.
+    pub(super) flow_held_close: bool,
     pub(super) flow_rev: u64,
     pub(super) flow_selected: Option<String>,
     pub(super) flow_dark: bool,
@@ -7817,9 +7819,14 @@ fn busy(s: &mut State) -> bool {
     }
     s.editor.interacting()
 }
+/// Saves Moodboard and flow edits that waited for an agent. Both are asked, so one close holds for both.
+fn pages_saved(s: &mut State) -> bool {
+    let board = board::ready_to_close(s);
+    flows::ready_to_close(s) && board
+}
 /// Saves this tab if it has unsaved work. False means it must stay open.
 pub(super) fn save_before_restart(s: &mut State) -> bool {
-    if busy(s) || !board::ready_to_close(s) {return false;}
+    if busy(s) || !pages_saved(s) {return false;}
     if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {return true;}
     save(s);
     !s.dirty() && !s.editor.changed
@@ -7829,7 +7836,7 @@ pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
     use rune::CloseResponse::*;
     if busy(s) {return Defer;}
     if crate::headless::may_discard(s.tab_id) {return Close;}
-    if !board::ready_to_close(s) {return Defer;}
+    if !pages_saved(s) {return Defer;}
     let name=s.editor.file.parent().map(file_name).unwrap_or_default();
     if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {
         return Close;
