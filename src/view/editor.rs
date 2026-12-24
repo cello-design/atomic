@@ -7953,8 +7953,8 @@ mod scope_tests {
         assert!(matches!(quit(&mut s, &mut tx), QuitResponse::Quit));
         assert!(matches!(quit(&mut s, &mut tx), QuitResponse::Defer), "a later quit asks again");
         // Only a Mac can quit without closing the window first, so only there does the app ask.
-        let mut app = crate::native_app(s).into_saved_state_runtime((1280., 820.), rune::Env::new(true, 1.));
-        let answer = app.runtime_mut().request_quit(rune::QuitReason::User);
+        let mut app = crate::native_app(s).headless_runtime_with_on_ready((1280., 820.), rune::Env::new(true, 1.));
+        let answer = app.request_quit(rune::QuitReason::User);
         assert_eq!(matches!(answer, QuitResponse::Defer), cfg!(target_os = "macos"));
     }
 
