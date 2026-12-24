@@ -378,8 +378,38 @@ impl Ramp {
             }
             refined.push(b);
         }
+        // Vello fills a table of colors from these, and a stretch that begins between two table
+        // steps is extended back to the earlier one. Next to a channel that is 0 that goes below
+        // 0, which wraps to 255 as a line across the ramp. So every stop goes on a table step,
+        // and the ones in between take the color that belongs there.
+        let steps = match refined.len() {
+            0..=2 => 256.0,
+            3 => 512.0,
+            _ => 1024.0,
+        };
+        let on_step = |offset: f32| (offset * steps).round() / steps;
+        let ends = paint.stops.clone();
+        let mut settled: Vec<ColorStop> = Vec::with_capacity(refined.len());
+        let mut end = 0;
+        for stop in refined {
+            if end < ends.len() && stop == ends[end] {
+                settled.push(ColorStop::from((on_step(stop.offset), stop.color)));
+                end += 1;
+                continue;
+            }
+            let (a, b) = (ends[end - 1], ends[end]);
+            let offset = on_step(stop.offset);
+            if settled.last().is_some_and(|last| offset <= last.offset) || offset >= on_step(b.offset) {
+                continue;
+            }
+            let color = a
+                .color
+                .interpolate(b.color, paint.interpolation_cs, paint.hue_direction)
+                .eval((offset - a.offset) / (b.offset - a.offset));
+            settled.push(ColorStop::from((offset, color.to_alpha_color::<Srgb>())));
+        }
         paint
-            .with_stops(refined.as_slice())
+            .with_stops(settled.as_slice())
             .with_interpolation_cs(ColorSpaceTag::Srgb)
     }
 

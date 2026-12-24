@@ -1,6 +1,6 @@
 //! Standalone frame-to-frame motion interpolation between two Atomic frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use kurbo::{BezPath, PathEl, Point};
 
@@ -655,18 +655,18 @@ impl ClipSegment {
         )?;
         let frame_mesh = MeshTrack::build(snode.mesh.as_ref(), enode.mesh.as_ref(), &pack.palette);
 
-        let s_kids = collect_children(scene, start, "start", snode.label())?;
-        let e_kids = collect_children(scene, end, "end", enode.label())?;
-        let e_map: HashMap<&str, Id> = e_kids.iter().copied().collect();
-        let s_map: HashMap<&str, Id> = s_kids.iter().copied().collect();
+        let s_kids = collect_layers(scene, start, "start")?;
+        let e_kids = collect_layers(scene, end, "end")?;
+        let e_map: HashMap<&str, Id> = e_kids.iter().map(|l| (l.key.as_str(), l.id)).collect();
+        let s_keys: HashSet<&str> = s_kids.iter().map(|l| l.key.as_str()).collect();
 
         let missing: Vec<&str> = s_kids
             .iter()
-            .filter_map(|&(l, _)| (!e_map.contains_key(l)).then_some(l))
+            .filter_map(|l| (!e_map.contains_key(l.key.as_str())).then_some(l.path.as_str()))
             .collect();
         let extra: Vec<&str> = e_kids
             .iter()
-            .filter_map(|&(l, _)| (!s_map.contains_key(l)).then_some(l))
+            .filter_map(|l| (!s_keys.contains(l.key.as_str())).then_some(l.path.as_str()))
             .collect();
         if !missing.is_empty() || !extra.is_empty() {
             let mut parts = Vec::new();
@@ -686,8 +686,9 @@ impl ClipSegment {
 
         let (dx, dy) = (eb.x0 - sb.x0, eb.y0 - sb.y0);
         let mut tracks = Vec::with_capacity(s_kids.len());
-        for (label, sid) in s_kids {
-            let (sn, en) = (&scene.nodes[sid], &scene.nodes[e_map[label]]);
+        for layer in &s_kids {
+            let (label, sid) = (layer.path.as_str(), layer.id);
+            let (sn, en) = (&scene.nodes[sid], &scene.nodes[e_map[layer.key.as_str()]]);
             check_style_compat(label, sn, en)?;
             let els = check_path_compat(label, &sn.d, &en.d)?;
             let fill = ColorTrack::new(label, &sn.fill, &en.fill, &pack.palette)?;
@@ -1057,29 +1058,49 @@ pub fn sweep_reflection(scene: &mut Scene, layer: Id) -> Result<Id, String> {
     Ok(s1)
 }
 
-fn collect_children<'a>(
-    scene: &'a Scene,
-    frame: Id,
-    side: &str,
-    flabel: &str,
-) -> Result<Vec<(&'a str, Id)>, String> {
-    let mut out = Vec::new();
-    let mut seen = HashMap::new();
+/// A layer of an animated frame, at any depth.
+struct ClipLayer {
+    id: Id,
+    /// What it is matched by in the other frame.
+    key: String,
+    /// What it is called in messages, such as `Card / Dot`.
+    path: String,
+}
+
+/// Every layer inside `frame`, each parent before what it holds. Positions are on the page, so a
+/// layer in a nested frame needs a track of its own; it doesn't move along with its parent.
+fn collect_layers(scene: &Scene, frame: Id, side: &str) -> Result<Vec<ClipLayer>, String> {
+    let mut kids: HashMap<Id, Vec<Id>> = HashMap::new();
     for &id in &scene.order {
-        let node = &scene.nodes[id];
-        if node.parent != Some(frame) {
-            continue;
+        if let Some(p) = scene.nodes[id].parent {
+            kids.entry(p).or_default().push(id);
         }
-        let label = node.label();
-        if label.trim().is_empty() {
-            return Err(format!("Unnamed layer in {side} frame '{flabel}'"));
+    }
+    let flabel = scene.nodes[frame].label();
+    let mut out: Vec<ClipLayer> = Vec::new();
+    let mut open = vec![(frame, String::new(), String::new())];
+    while let Some((parent, key, path)) = open.pop() {
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for &id in kids.get(&parent).into_iter().flatten() {
+            let label = scene.nodes[id].label();
+            let n = seen.entry(label).or_default();
+            *n += 1;
+            if parent == frame {
+                if label.trim().is_empty() {
+                    return Err(format!("Unnamed layer in {side} frame '{flabel}'"));
+                }
+                if *n > 1 {
+                    return Err(format!(
+                        "Duplicate layer name '{label}' in {side} frame '{flabel}'"
+                    ));
+                }
+            }
+            // Repeated names are common inside a card, so the ones there are matched in order.
+            let key = format!("{key}\u{1f}{label}\u{1e}{n}");
+            let path = if path.is_empty() { label.to_owned() } else { format!("{path} / {label}") };
+            open.push((id, key.clone(), path.clone()));
+            out.push(ClipLayer { id, key, path });
         }
-        if seen.insert(label, id).is_some() {
-            return Err(format!(
-                "Duplicate layer name '{label}' in {side} frame '{flabel}'"
-            ));
-        }
-        out.push((label, id));
     }
     Ok(out)
 }
@@ -1325,6 +1346,59 @@ mod tests {
             assert!((send.nodes[c1].scale - 1.5).abs() < 1e-9);
         }
         assert!(clip.sample(25).is_err());
+    }
+
+    #[test]
+    fn layers_inside_a_moving_frame_end_where_they_were_drawn() {
+        let mut scene = Scene::default();
+        let (f1, f2) = (
+            frame(&mut scene, "Start", 0.0, 0.0),
+            frame(&mut scene, "End", 500.0, 0.0),
+        );
+        // A card with two dots of the same name, and a badge two frames deep.
+        let mut card = |f: Id, dx: f64, dy: f64| {
+            let c = child(&mut scene, f, "Card", "Frame", 20.0 + dx, 20.0 + dy);
+            scene.nodes[c].frame_title = Some("Card".into());
+            let d1 = child(&mut scene, c, "Dot", "Rect", 30.0 + dx, 30.0 + dy);
+            let d2 = child(&mut scene, c, "Dot", "Rect", 60.0 + dx, 30.0 + dy);
+            let row = child(&mut scene, c, "Row", "Frame", 30.0 + dx, 60.0 + dy);
+            scene.nodes[row].frame_title = Some("Row".into());
+            let badge = child(&mut scene, row, "Badge", "Rect", 35.0 + dx, 65.0 + dy);
+            [c, d1, d2, row, badge]
+        };
+        let from = card(f1, 0.0, 0.0);
+        let to = card(f2, 600.0, 40.0);
+        scene.nodes[to[4]].fill = "danger".into();
+        scene.nodes[to[1]].opacity = 0.5;
+        let mut pack = editorial_warm();
+        pack.motion.enter_frames = int(11);
+        let clip = Clip::new_with_options(
+            &scene,
+            f1,
+            f2,
+            &pack,
+            ClipOptions {
+                duration_ms: Some(1000),
+                fps: Some(11),
+                easing: ClipEasing::Linear,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mid, last) = (clip.sample(5).unwrap(), clip.sample(clip.frames() - 1).unwrap());
+        let p = clip.progress(5);
+        assert!(p > 0.2 && p < 0.8, "{p}");
+        for (a, b) in from.iter().zip(to.iter()) {
+            let (s, e, l, m) = (&scene.nodes[*a], &scene.nodes[*b], &last.nodes[*a], &mid.nodes[*a]);
+            assert_eq!((l.x, l.y), (e.x - 500.0, e.y), "{} ends in place", s.label());
+            assert_eq!((l.fill.as_str(), l.opacity), (e.fill.as_str(), e.opacity), "{}", s.label());
+            assert!((m.x - (s.x + 100.0 * p)).abs() < 1e-9, "{} is on its way", s.label());
+            assert!((m.y - (s.y + 40.0 * p)).abs() < 1e-9, "{} is on its way", s.label());
+        }
+        // A nested layer the end frame doesn't have is named, as one straight in the frame is.
+        scene.nodes[to[4]].name = "Seal".into();
+        let err = Clip::new(&scene, f1, f2, &pack).unwrap_err();
+        assert!(err.contains("Card / Row / Badge") && err.contains("Card / Row / Seal"), "{err}");
     }
 
     #[test]

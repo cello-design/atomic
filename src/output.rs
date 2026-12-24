@@ -1299,6 +1299,44 @@ mod tests {
         let other = ffmpeg_error(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert!(!other.contains(ffmpeg_install()), "{other}");
     }
+    /// A color that is exactly 0 at a middle stop must not come out as 255 on a row next to it.
+    #[test]
+    fn a_channel_that_reaches_zero_never_wraps_across_a_gradient() {
+        use crate::ramp::{Ramp, Stop};
+        let mut wrong = Vec::new();
+        for step in 0..60u32 {
+            let middle = 0.2 + f64::from(step) * 0.0101;
+            let colors = [[255, 34, 0], [0, 200, 0], [17, 51, 255]];
+            let mut scene = Scene::default();
+            let mut n = Node::new("Sky", 0., 0.);
+            n.d = "M0 0H8V1100H0Z".into();
+            n.gradient = Some(Ramp {
+                radial: false,
+                degrees: 180.,
+                stops: [0., middle, 1.]
+                    .into_iter()
+                    .zip(colors)
+                    .map(|(offset, [r, g, b])| Stop {
+                        color: format!("#{r:02x}{g:02x}{b:02x}"),
+                        offset,
+                    })
+                    .collect(),
+            });
+            scene.add(n);
+            let img = raster(&scene, &crate::pack::editorial_warm(), 1., true, 1., false).unwrap();
+            let column: Vec<_> =
+                img.enumerate_pixels().filter(|(x, _, p)| *x == img.width() / 2 && p[3] == 255).collect();
+            assert!(column.len() > 1000);
+            // Red only falls and blue only rises, so no row may step back the other way.
+            for pair in column.windows(2) {
+                let (above, below) = (pair[0].2, pair[1].2);
+                if below[0] > above[0].saturating_add(1) || above[2] > below[2].saturating_add(1) {
+                    wrong.push(format!("middle {middle:.4}, row {}: {:?} then {:?}", pair[1].1, above.0, below.0));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} rows: {:#?}", wrong.len(), &wrong[..wrong.len().min(6)]);
+    }
     fn gradient_scene(radial: bool) -> Scene {
         use crate::ramp::{Ramp, Stop};
         let mut scene = Scene::default();
