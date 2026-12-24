@@ -1402,6 +1402,40 @@ mod tests {
     }
 
     #[test]
+    fn what_a_component_holds_moves_with_it() {
+        let pack = editorial_warm();
+        let mut scene = Scene::default();
+        let (f1, f2) = (
+            frame(&mut scene, "Start", 0.0, 0.0),
+            frame(&mut scene, "End", 500.0, 0.0),
+        );
+        let badge = child(&mut scene, f1, "Badge", "Frame", 20.0, 20.0);
+        scene.nodes[badge].frame_title = Some("Badge".into());
+        child(&mut scene, badge, "Dot", "Rect", 30.0, 30.0);
+        let row = child(&mut scene, badge, "Row", "Frame", 40.0, 60.0);
+        scene.nodes[row].frame_title = Some("Row".into());
+        child(&mut scene, row, "Mark", "Rect", 45.0, 65.0);
+        let (cid, from) = crate::components::create_from_frame(&mut scene, badge, None, &pack).unwrap();
+        let to = crate::components::insert_instance(
+            &mut scene, &cid, 640.0, 90.0, Some(f2), Default::default(), &pack,
+        )
+        .unwrap();
+        let clip = Clip::new(&scene, f1, f2, &pack).unwrap();
+        let last = clip.sample(clip.frames() - 1).unwrap();
+        let (a, b) = (scene.scope(&[from]), scene.scope(&[to]));
+        assert_eq!((a.len(), b.len()), (4, 4));
+        for &i in &a {
+            let e = b
+                .iter()
+                .map(|&j| &scene.nodes[j])
+                .find(|e| e.part_id == scene.nodes[i].part_id)
+                .unwrap();
+            let l = &last.nodes[i];
+            assert_eq!((l.x, l.y), (e.x - 500.0, e.y), "{} ends in place", l.label());
+        }
+    }
+
+    #[test]
     fn constraints_reject_mismatches() {
         let pack = editorial_warm();
         let mut scene = Scene::default();
