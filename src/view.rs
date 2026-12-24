@@ -510,7 +510,10 @@ fn badge(check: &ContrastCheck) -> El {
 // Header
 // ---------------------------------------------------------------------------------------------
 
-fn header(s: &State, leading: f32, trailing: f32, top_inset: f32) -> El {
+fn header(s: &State, w: f32, leading: f32, insets: rune::ChromeInsets) -> El {
+    // Where the row can't fit beside Windows' own buttons, it sits below them.
+    let below = insets.trailing > 0. && w < 1360.;
+    let (trailing, top_inset) = if below { (0., insets.top + insets.height) } else { (insets.trailing, insets.top) };
     let p = s.pack();
     let current = p.matching_preset();
     let presets_row = segmented(
@@ -556,6 +559,8 @@ fn header(s: &State, leading: f32, trailing: f32, top_inset: f32) -> El {
             col()
                 .key("identity")
                 .w(LEFT_W - 44.0)
+                .shrink()
+                .min_w(140.0)
                 .gap(3.0)
                 .child(row().gap(8.0).center_y().child(label(name, 16.0, 600.0, INK).shrink().truncate()).children(
                     s.dirty().then(|| {
@@ -1703,7 +1708,7 @@ fn system(s:&State,cx:&mut Cx<State>)->El{
         .w_full()
         .h_full()
         .fill(c(BG))
-        .child(header(s, leading, insets.trailing, insets.top))
+        .child(header(s, cx.window_size().0, leading, insets))
         .child(el().key("header-rule").w_full().h(1.0).fill(c(EDGE)))
         .child(
             row()

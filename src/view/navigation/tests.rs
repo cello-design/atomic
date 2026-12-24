@@ -257,7 +257,7 @@ fn nothing_to_click_sits_under_the_window_buttons() {
     let tabs = [Tab::Design, Tab::System, Tab::Flows, Tab::Mood, Tab::Versions, Tab::Exports];
     let panels = [
         "", "threads", "comments", "bank", "intake", "home", "onboarding", "review", "chat", "act", "search", "projects",
-        "shapes", "workspaces", "context", "corner", "settings", "settings-projects", "settings-export", "settings-keys",
+        "shapes", "workspaces", "context", "corner", "low corner", "settings", "settings-projects", "settings-export", "settings-keys",
         "settings-devices", "settings-help", "keys", "palette", "update", "curate", "system",
     ];
     // Every page on its own, then every panel and dialog over the canvas and over the Moodboard.
@@ -280,7 +280,9 @@ fn nothing_to_click_sits_under_the_window_buttons() {
                 "keys" => s.editor.set_help(true),
                 "palette" => s.shell.palette.open(false),
                 "curate" => s.editor.curate_open = true,
-                "corner" => s.shell.popup = Some(Popup::new(Menu::Context([w - 4., 0.]))),
+                // Right-clicks as near the buttons as the canvas goes: just under the title bar, and at the bottom.
+                "corner" => s.shell.popup = Some(Popup::new(Menu::Context([w - 4., tall + 1.]))),
+                "low corner" => s.shell.popup = Some(Popup::new(Menu::Context([w - 4., h - 4.]))),
                 "update" => {
                     s.shell.update = Some(crate::updater::UpdateStatus { available_version: "9.9.9".into(), ..Default::default() });
                     s.shell.update_dialog = true;
@@ -296,7 +298,9 @@ fn nothing_to_click_sits_under_the_window_buttons() {
             for e in rt.elements() {
                 let [x, y, ew, eh] = e.visible;
                 let control = e.focusable || matches!(e.role, "button" | "tab" | "switch" | "slider");
-                if !control || e.exiting || ew < 1. || eh < 1. {
+                // A backdrop behind a dialog fills the window, so it can be clicked anywhere else.
+                let backdrop = ew > w - 1. && eh > h - 1.;
+                if !control || backdrop || e.exiting || ew < 1. || eh < 1. {
                     continue;
                 }
                 seen += 1;
@@ -309,10 +313,12 @@ fn nothing_to_click_sits_under_the_window_buttons() {
     };
     let look = &look;
     std::thread::scope(|t| {
+        let mut under = Vec::new();
         for job in sizes.map(|size| t.spawn(move || look(size))) {
-            let (seen, under) = job.join().unwrap();
+            let (seen, found) = job.join().unwrap();
             assert!(seen > 1_000, "{seen}");
-            assert!(under.is_empty(), "under the window buttons:\n{}", under.into_iter().collect::<Vec<_>>().join("\n"));
+            under.extend(found);
         }
+        assert!(under.is_empty(), "under the window buttons:\n{}", under.join("\n"));
     });
 }
