@@ -211,6 +211,71 @@ fn edits_older_than_the_saved_project_go_to_versions() {
 }
 
 #[test]
+fn two_copies_of_one_project_both_come_back() {
+    let place = Place::new();
+    let mut one = place.saved_window("Poster");
+    let mut two = place.window("Poster");
+    draw(&mut one, "One");
+    draw(&mut two, "Two");
+    copy(&mut one);
+    copy(&mut two);
+    drop((one, two));
+    let mut s = place.window("Poster");
+    assert_eq!(s.shell.left.len(), 2);
+    bring_back(&mut s, 0);
+    let first = if has(&s, "One") { "One" } else { "Two" };
+    let other = if first == "One" { "Two" } else { "One" };
+    bring_back(&mut s, 0);
+    assert!(has(&s, first) && !has(&s, other) && s.status.contains("Versions"), "{}", s.status);
+    let version = read_revision(&s.editor.versions[0]).unwrap();
+    assert!(version.scene.nodes.values().any(|n| n.name == other));
+    assert_eq!(place.copies(), 1);
+}
+
+#[test]
+fn saving_just_before_the_end_leaves_nothing_to_offer() {
+    let place = Place::new();
+    let mut s = place.saved_window("Poster");
+    draw(&mut s, "Saved in time");
+    copy(&mut s);
+    save(&mut s).unwrap();
+    quitting(&mut s);
+    assert_eq!(place.copies(), 0);
+}
+
+// Windows won't move a folder that holds an open lock.
+#[cfg(unix)]
+#[test]
+fn a_copy_that_could_not_be_written_is_tried_again() {
+    let place = Place::new();
+    let mut s = place.saved_window("Poster");
+    draw(&mut s, "Edit");
+    let (copies, away) = (place.0.join("copies"), place.0.join("away"));
+    // A file where the folder should be makes every write fail.
+    fs::rename(&copies, &away).unwrap();
+    fs::write(&copies, "").unwrap();
+    let mut app = app!(s);
+    let rt = app.runtime_mut();
+    for _ in 0..4 {
+        rt.frame(1.);
+    }
+    let slot = rt.state.recovery.file.clone();
+    for _ in 0..200 {
+        if slot.failed.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(slot.failed.load(Ordering::SeqCst));
+    fs::remove_file(&copies).unwrap();
+    fs::create_dir(&copies).unwrap();
+    for _ in 0..3 {
+        rt.frame(1.);
+    }
+    place.settles_at(1);
+}
+
+#[test]
 fn a_project_that_was_never_saved_comes_back() {
     let place = Place::new();
     let mut s = place.window("New");

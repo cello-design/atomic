@@ -38,6 +38,8 @@ pub(in crate::view) struct Slot {
 #[derive(Default)]
 struct CopyFile {
     newest: AtomicU64,
+    /// The last write didn't reach the disk, so the next pause tries again.
+    failed: AtomicBool,
     disk: Mutex<()>,
 }
 
@@ -172,16 +174,20 @@ pub(in crate::view) fn poll(s: &mut State, t: f64, tx: &mut Tx) {
 }
 
 fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) {
-    if !worth_keeping(s) {
+    let wait = t < s.recovery.next || s.editor.interacting();
+    // Without a copy there is nothing to remove, so the look for unsaved work can wait too.
+    if !(wait && s.recovery.last.is_none()) && !worth_keeping(s) {
         forget(keeper, s, false);
+        s.recovery.next = t + PAUSE;
         return;
     }
-    if t < s.recovery.next || s.editor.interacting() {
+    if wait {
         tx.wake_after(std::time::Duration::from_secs_f64((s.recovery.next - t).clamp(0.1, PAUSE)));
         return;
     }
     s.recovery.next = t + PAUSE;
-    if s.recovery.last.as_ref().is_some_and(|(scene, style)| *style == s.doc.pack && same_scene(scene, &s.editor.scene)) {
+    let failed = s.recovery.file.failed.swap(false, Ordering::SeqCst);
+    if !failed && s.recovery.last.as_ref().is_some_and(|(scene, style)| *style == s.doc.pack && same_scene(scene, &s.editor.scene)) {
         return;
     }
     write(keeper, s, false);
@@ -199,7 +205,12 @@ fn write(keeper: &Keeper, s: &mut State, wait: bool) -> bool {
         let copy = Writing { file: &file, revision: &revision, existed, at: now(), scene: &scene, style: &style };
         let Ok(bytes) = serde_json::to_vec(&copy) else { return false };
         let _disk = slot.disk.lock().unwrap_or_else(|e| e.into_inner());
-        slot.newest.load(Ordering::SeqCst) == mine && atomic_write(&path, &bytes).is_ok()
+        if slot.newest.load(Ordering::SeqCst) != mine {
+            return false;
+        }
+        let kept = atomic_write(&path, &bytes).is_ok();
+        slot.failed.store(!kept, Ordering::SeqCst);
+        kept
     };
     if wait {
         return job();
@@ -248,13 +259,19 @@ pub(in crate::view) fn quitting(s: &mut State) {
     if keeper.settled.load(Ordering::Relaxed) {
         return;
     }
-    if !s.shell.no_tabs && worth_keeping(s) {
-        write(&keeper, s, true);
+    if !s.shell.no_tabs {
+        last_look(&keeper, s);
     }
     for tab in s.shell.parked_mut() {
-        if worth_keeping(tab) {
-            write(&keeper, tab, true);
-        }
+        last_look(&keeper, tab);
+    }
+}
+
+fn last_look(keeper: &Keeper, s: &mut State) {
+    if worth_keeping(s) {
+        write(keeper, s, true);
+    } else {
+        forget(keeper, s, true);
     }
 }
 
@@ -275,7 +292,7 @@ pub(in crate::view) fn bring_back(s: &mut State, i: usize) {
     match read(&path).and_then(|copy| put_back(s, copy)) {
         Ok(message) => {
             s.shell.left.remove(i);
-            // Its own copy first, so there is always one on disk.
+            // Its own copy first, so there is always one on disk. Ones in Versions are on disk already.
             let kept = s.shell.keeper.clone().is_none_or(|keeper| !worth_keeping(s) || write(&keeper, s, true));
             if kept {
                 let _ = fs::remove_file(path);
@@ -314,11 +331,14 @@ fn put_back(s: &mut State, copy: Copy) -> Result<String, String> {
         let page = s.editor.page.pages.find_by_file(&crate::pages::project_root_for(&copy.file).unwrap_or_default(), &copy.file).map(|p| p.id.clone());
         switch_page(s, &page.ok_or("Its page is no longer in the project")?)?;
     }
-    if s.editor.baseline.revision() != copy.revision {
-        // Someone saved the project since. Keep both, as a save over a changed project does.
+    // The project moved on since: saved again, or holding other unsaved edits. Keep both, as a
+    // save over a changed project does.
+    let saved_since = s.editor.baseline.revision() != copy.revision;
+    if saved_since || editor::unsaved(s) {
         let version = write_revision(&s.editor.file, &copy.scene, &copy.style, "unsaved", &[])?;
         s.editor.versions.insert(0, version);
-        return Ok("This project was saved again after these edits. They are in Versions.".into());
+        let why = if saved_since { "This project was saved again after these edits" } else { "This project already has other unsaved edits" };
+        return Ok(format!("{why}. The restored ones are in Versions."));
     }
     show(s, copy);
     Ok("Unsaved edits restored · Save to keep them".into())
