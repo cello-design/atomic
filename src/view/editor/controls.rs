@@ -1479,6 +1479,13 @@ pub(crate) fn capture(s: &mut State, k: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    if !s.shell.left.is_empty() && !s.shell.onboarding.open {
+        // Escape decides later. The dialog's own buttons get the keys that move to and press them.
+        if k.key == Key::Escape {
+            s.shell.left.clear();
+        }
+        return !(matches!(k.key, Key::Tab | Key::Enter) || matches!(&k.key, Key::Text(t) if t == " "));
+    }
     if s.shell.update_dialog {
         if k.key == Key::Escape {
             s.shell.update_dialog = false;

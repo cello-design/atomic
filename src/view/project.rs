@@ -10,6 +10,7 @@ use std::{
 };
 
 pub(crate) mod record_live;
+pub(super) mod recover;
 pub(super) mod refresh;
 
 /// A byte-for-byte baseline includes edits by Slate or a text editor between Atomic saves.
@@ -34,6 +35,18 @@ fn optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Err(err) => Err(format!("Cannot read {} · {err}", path.display())),
     }
 }
+/// Excludes root, which is a runtime-only path. Destructured exhaustively so new persisted
+/// scene fields must be accounted for here.
+fn same_scene(saved: &Scene, scene: &Scene) -> bool {
+    let Scene { project_id, media_refs, components, libraries, deck_manifest,
+        datasets, proto_vars, nodes, order, root: _ } = scene;
+    saved.project_id == *project_id && saved.order == *order
+        && saved.nodes.len() == nodes.len() && saved.proto_vars == *proto_vars
+        && saved.media_refs == *media_refs && saved.components == *components
+        && saved.libraries == *libraries && saved.deck_manifest == *deck_manifest
+        && saved.datasets == *datasets
+        && nodes.iter().all(|(id,n)| saved.nodes.get(id) == Some(n))
+}
 impl Baseline {
     fn revision(&self) -> &str {
         self.revision.get_or_init(|| {
@@ -55,17 +68,7 @@ impl Baseline {
             let Ok(saved) = serde_json::from_slice::<Scene>(data) else { return false; };
             let _ = self.saved_scene.set(Box::new(saved));
         }
-        let saved = self.saved_scene.get().unwrap();
-        // Exclude root, which is a runtime-only path. Destructure exhaustively so
-        // new persisted scene fields must be accounted for here.
-        let Scene { project_id, media_refs, components, libraries, deck_manifest,
-            datasets, proto_vars, nodes, order, root: _ } = scene;
-        saved.project_id == *project_id && saved.order == *order
-            && saved.nodes.len() == nodes.len() && saved.proto_vars == *proto_vars
-            && saved.media_refs == *media_refs && saved.components == *components
-            && saved.libraries == *libraries && saved.deck_manifest == *deck_manifest
-            && saved.datasets == *datasets
-            && nodes.iter().all(|(id,n)| saved.nodes.get(id) == Some(n))
+        same_scene(self.saved_scene.get().unwrap(), scene)
     }
 
     pub(super) fn read(path: &Path) -> Result<Self, String> {

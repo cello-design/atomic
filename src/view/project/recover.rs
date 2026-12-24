@@ -1,0 +1,344 @@
+//! Copies of unsaved edits, so a crash, a forced quit or a sign-out doesn't lose them.
+//!
+//! Each open tab with unsaved work has one file in Atomic's own data folder, never in the project.
+//! It is written shortly after an edit and removed on Save or when someone chooses not to save.
+//! A window holds the lock beside its copies while it runs, so a copy whose lock is free was left
+//! behind, and the next start offers it.
+use super::*;
+use std::fs::{File, TryLockError};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
+
+/// The longest an edit waits for its copy, in seconds.
+const PAUSE: f64 = 2.;
+
+/// This window's place for copies. A window that never opened its settings, such as a scripted one, has none.
+pub(in crate::view) struct Keeper {
+    dir: PathBuf,
+    id: String,
+    _lock: File,
+    /// The window is closing and everything unsaved was saved or let go, so nothing writes it again.
+    settled: AtomicBool,
+}
+
+/// One tab's copy.
+#[derive(Default)]
+pub(in crate::view) struct Slot {
+    last: Option<(Scene, StylePack)>,
+    next: f64,
+    file: Arc<CopyFile>,
+}
+
+/// Writes happen on other threads. Only the newest request counts, so a slow write can't bring
+/// back a copy that was removed since.
+#[derive(Default)]
+struct CopyFile {
+    newest: AtomicU64,
+    disk: Mutex<()>,
+}
+
+#[derive(Serialize)]
+struct Writing<'a> {
+    file: &'a Path,
+    revision: &'a str,
+    existed: bool,
+    at: u64,
+    scene: &'a Scene,
+    style: &'a StylePack,
+}
+
+#[derive(Deserialize)]
+struct Copy {
+    file: PathBuf,
+    revision: String,
+    existed: bool,
+    at: u64,
+    scene: Scene,
+    style: StylePack,
+}
+
+/// A copy left behind by a window that ended with unsaved work.
+pub(in crate::view) struct Left {
+    path: PathBuf,
+    pub(in crate::view) name: String,
+    pub(in crate::view) when: String,
+    // Held while it is on offer, so a second window doesn't offer it too.
+    _lock: Rc<File>,
+}
+
+impl Keeper {
+    pub(in crate::view) fn new(dir: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let lock = File::create(dir.join(format!("{id}.lock"))).map_err(|e| e.to_string())?;
+        // A disk without locks still keeps copies. Another window might offer them early, which loses nothing.
+        let _ = lock.try_lock();
+        Ok(Self { dir, id, _lock: lock, settled: AtomicBool::new(false) })
+    }
+
+    fn path(&self, tab: u64) -> PathBuf {
+        self.dir.join(format!("{}.{tab}.json", self.id))
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn when(at: u64) -> String {
+    let count = |n: u64, unit: &str| format!("{n} {unit}{} ago", plural(n as usize));
+    match now().saturating_sub(at) / 60 {
+        0 => "Just now".into(),
+        m if m < 60 => count(m, "minute"),
+        m if m < 60 * 24 => count(m / 60, "hour"),
+        m => count(m / 60 / 24, "day"),
+    }
+}
+
+/// Unsaved work that would be missed. An untouched new project has nothing in it yet.
+fn worth_keeping(s: &State) -> bool {
+    !s.editor.file.as_os_str().is_empty()
+        && editor::unsaved(s)
+        && !(s.editor.scene.nodes.is_empty() && s.editor.baseline.artwork.is_none())
+}
+
+/// Starts keeping copies and collects the ones left behind.
+pub(in crate::view) fn start(s: &mut State, dir: PathBuf) {
+    s.shell.left = left_behind(&dir);
+    match Keeper::new(dir) {
+        Ok(keeper) => s.shell.keeper = Some(Rc::new(keeper)),
+        Err(err) => editor::report(s, Err(format!("Atomic can't keep a copy of unsaved edits · {err}"))),
+    }
+}
+
+fn left_behind(dir: &Path) -> Vec<Left> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    let mut owners: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
+    let mut locks = Vec::new();
+    for path in entries.flatten().map(|e| e.path()) {
+        let name = file_name(&path);
+        if let Some(id) = name.strip_suffix(".lock") {
+            locks.push((id.to_owned(), path));
+        } else if name.ends_with(".json") && !name.starts_with('.')
+            && let Some((id, _)) = name.split_once('.')
+        {
+            owners.entry(id.to_owned()).or_default().push(path);
+        }
+    }
+    // Locks of windows that ended long ago without leaving a copy.
+    for (id, path) in locks {
+        let old = fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 60));
+        if old && !owners.contains_key(&id) && File::open(&path).is_ok_and(|f| f.try_lock().is_ok()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    let mut found = Vec::new();
+    for (id, paths) in owners {
+        let Ok(lock) = File::options().create(true).truncate(false).write(true).open(dir.join(format!("{id}.lock"))) else { continue };
+        if matches!(lock.try_lock(), Err(TryLockError::WouldBlock)) {
+            continue;
+        }
+        let lock = Rc::new(lock);
+        for path in paths {
+            // One that can't be read stays where it is.
+            let Ok(copy) = read(&path) else { continue };
+            found.push((copy.at, Left { path, name: navigation::title(&copy.file), when: when(copy.at), _lock: lock.clone() }));
+        }
+    }
+    found.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    found.into_iter().map(|(_, left)| left).collect()
+}
+
+fn read(path: &Path) -> Result<Copy, String> {
+    let bytes = crate::encoding::read_limited(path, crate::encoding::MAX_SCENE_BYTES).map_err(|e| e.to_string())?;
+    let copy: Copy = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    copy.scene.validate()?;
+    Ok(copy)
+}
+
+/// Keeps every tab's copy in step with its unsaved work.
+pub(in crate::view) fn poll(s: &mut State, t: f64, tx: &mut Tx) {
+    let Some(keeper) = s.shell.keeper.clone().filter(|k| !k.settled.load(Ordering::Relaxed)) else { return };
+    if !s.shell.no_tabs {
+        tick(&keeper, s, t, tx);
+    }
+    for tab in s.shell.parked_mut() {
+        tick(&keeper, tab, t, tx);
+    }
+}
+
+fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) {
+    if !worth_keeping(s) {
+        forget(keeper, s, false);
+        return;
+    }
+    if t < s.recovery.next || s.editor.interacting() {
+        tx.wake_after(std::time::Duration::from_secs_f64((s.recovery.next - t).clamp(0.1, PAUSE)));
+        return;
+    }
+    s.recovery.next = t + PAUSE;
+    if s.recovery.last.as_ref().is_some_and(|(scene, style)| *style == s.doc.pack && same_scene(scene, &s.editor.scene)) {
+        return;
+    }
+    write(keeper, s, false);
+}
+
+/// Writes this tab's copy, on this thread when there may be no later.
+fn write(keeper: &Keeper, s: &mut State, wait: bool) -> bool {
+    let (scene, style) = (s.editor.scene.clone(), s.doc.pack.clone());
+    s.recovery.last = Some((scene.clone(), style.clone()));
+    let slot = s.recovery.file.clone();
+    let mine = slot.newest.fetch_add(1, Ordering::SeqCst) + 1;
+    let (path, file) = (keeper.path(s.tab_id), s.editor.file.clone());
+    let (revision, existed) = (s.editor.baseline.revision().to_owned(), s.editor.baseline.artwork.is_some());
+    let job = move || {
+        let copy = Writing { file: &file, revision: &revision, existed, at: now(), scene: &scene, style: &style };
+        let Ok(bytes) = serde_json::to_vec(&copy) else { return false };
+        let _disk = slot.disk.lock().unwrap_or_else(|e| e.into_inner());
+        slot.newest.load(Ordering::SeqCst) == mine && atomic_write(&path, &bytes).is_ok()
+    };
+    if wait {
+        return job();
+    }
+    std::thread::spawn(job);
+    true
+}
+
+/// Removes this tab's copy: its work is saved, or someone chose to let it go.
+fn forget(keeper: &Keeper, s: &mut State, wait: bool) {
+    if s.recovery.last.take().is_none() {
+        return;
+    }
+    let slot = s.recovery.file.clone();
+    let mine = slot.newest.fetch_add(1, Ordering::SeqCst) + 1;
+    let path = keeper.path(s.tab_id);
+    let job = move || {
+        let _disk = slot.disk.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.newest.load(Ordering::SeqCst) == mine {
+            let _ = fs::remove_file(path);
+        }
+    };
+    if wait { job() } else { drop(std::thread::spawn(job)) }
+}
+
+/// This tab closed, with its question answered.
+pub(in crate::view) fn closed(s: &mut State) {
+    if let Some(keeper) = s.shell.keeper.clone() {
+        forget(&keeper, s, true);
+    }
+}
+
+/// The whole window closed, with every question answered.
+pub(in crate::view) fn all_closed(s: &mut State) {
+    let Some(keeper) = s.shell.keeper.clone() else { return };
+    forget(&keeper, s, true);
+    for tab in s.shell.parked_mut() {
+        forget(&keeper, tab, true);
+    }
+    keeper.settled.store(true, Ordering::Relaxed);
+}
+
+/// The app is ending. When the system ends it, nobody was asked, so the last edits are written now.
+pub(in crate::view) fn quitting(s: &mut State) {
+    let Some(keeper) = s.shell.keeper.clone() else { return };
+    if keeper.settled.load(Ordering::Relaxed) {
+        return;
+    }
+    if !s.shell.no_tabs && worth_keeping(s) {
+        write(&keeper, s, true);
+    }
+    for tab in s.shell.parked_mut() {
+        if worth_keeping(tab) {
+            write(&keeper, tab, true);
+        }
+    }
+}
+
+/// Throws a copy away.
+pub(in crate::view) fn discard(s: &mut State, i: usize) {
+    if i < s.shell.left.len() {
+        let left = s.shell.left.remove(i);
+        if let Err(err) = fs::remove_file(&left.path) {
+            editor::report(s, Err(format!("Could not remove the copy · {err}")));
+        }
+    }
+}
+
+/// Opens the project with the edits back in it, unsaved. The project's own files stay as they are.
+pub(in crate::view) fn bring_back(s: &mut State, i: usize) {
+    let Some(left) = s.shell.left.get(i) else { return };
+    let (path, name) = (left.path.clone(), left.name.clone());
+    match read(&path).and_then(|copy| put_back(s, copy)) {
+        Ok(message) => {
+            s.shell.left.remove(i);
+            // Its own copy first, so there is always one on disk.
+            let kept = s.shell.keeper.clone().is_none_or(|keeper| !worth_keeping(s) || write(&keeper, s, true));
+            if kept {
+                let _ = fs::remove_file(path);
+            }
+            editor::report(s, Ok(message));
+        }
+        Err(err) => editor::report(s, Err(format!("Could not restore {name} · {err}"))),
+    }
+}
+
+fn put_back(s: &mut State, copy: Copy) -> Result<String, String> {
+    let main = crate::pages::project_root_for(&copy.file).map(|root| root.join("atomic.json")).unwrap_or_else(|| copy.file.clone());
+    if !copy.file.is_file() {
+        let open = navigation::tabs(s).find(|(_, tab)| crate::recent::same_file(&tab.editor.file, &copy.file)).map(|(i, _)| i);
+        if let Some(i) = open.filter(|_| !copy.existed) {
+            navigation::activate(s, i);
+        } else {
+            // Never saved, or its folder is gone. A missing folder means Save asks for a new one.
+            let file = if copy.existed || !copy.file.is_absolute() {
+                PathBuf::from(navigation::title(&copy.file)).join("atomic.json")
+            } else {
+                copy.file.clone()
+            };
+            let style = if file.is_absolute() { file.with_file_name("style.json") } else { PathBuf::new() };
+            let mut next = Box::new(State::new(Document::new(&style, copy.style.clone()), false));
+            next.editor.styles = false;
+            next.editor.scene.root = file.is_absolute().then(|| file.parent().map(Path::to_path_buf)).flatten();
+            next.editor.file = file;
+            navigation::open_state(s, next);
+        }
+        show(s, copy);
+        return Ok("Unsaved edits restored · Save to keep them".into());
+    }
+    navigation::open_path(s, main, false)?;
+    if s.editor.file != copy.file && !crate::recent::same_file(&s.editor.file, &copy.file) {
+        let page = s.editor.page.pages.find_by_file(&crate::pages::project_root_for(&copy.file).unwrap_or_default(), &copy.file).map(|p| p.id.clone());
+        switch_page(s, &page.ok_or("Its page is no longer in the project")?)?;
+    }
+    if s.editor.baseline.revision() != copy.revision {
+        // Someone saved the project since. Keep both, as a save over a changed project does.
+        let version = write_revision(&s.editor.file, &copy.scene, &copy.style, "unsaved", &[])?;
+        s.editor.versions.insert(0, version);
+        return Ok("This project was saved again after these edits. They are in Versions.".into());
+    }
+    show(s, copy);
+    Ok("Unsaved edits restored · Save to keep them".into())
+}
+
+fn show(s: &mut State, copy: Copy) {
+    let e = &mut s.editor;
+    let mut scene = copy.scene;
+    scene.root = e.scene.root.clone();
+    let old = std::mem::replace(&mut e.scene, scene);
+    let style = std::mem::replace(&mut s.doc.pack, copy.style);
+    e.sel = None;
+    e.extra.clear();
+    e.reset_navigation();
+    // One undo goes back to what was saved.
+    e.remember(editor::Change::Merge(old, Vec::new(), Box::new(style)));
+    e.publish = true;
+    e.changed = true;
+    e.reset();
+}
+
+#[cfg(test)]
+mod tests;

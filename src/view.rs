@@ -63,6 +63,8 @@ pub struct State {
     image_take: Option<editor::ImageTake>,
     /// Sends a note when a newer Vault copy of this project has arrived.
     vault_pull: Option<std::sync::mpsc::Receiver<String>>,
+    /// This tab's copy of its unsaved work.
+    recovery: project::recover::Slot,
 }
 
 impl State {
@@ -93,6 +95,7 @@ impl State {
             tone: Tone::Quiet,
             image_take: None,
             vault_pull: None,
+            recovery: Default::default(),
         }
     }
 
@@ -2019,6 +2022,10 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+pub fn quitting(s: &mut State, _: &mut Tx) {
+    project::recover::quitting(s);
 }
 
 pub fn open_home_on_launch(s: &mut State) {

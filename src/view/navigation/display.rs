@@ -399,8 +399,44 @@ pub(in crate::view) fn overlay(s: &State, root: El, w: f32, h: f32) -> El {
     }
     if s.shell.onboarding.open {
         root = root.child(crate::view::onboarding::overlay(s, w, h));
+    } else if !s.shell.left.is_empty() {
+        root = root.child(recovery_dialog(s, w, h));
     }
     root
+}
+
+/// Offers unsaved work from a window that ended early. Closing it keeps the copies for the next start.
+fn recovery_dialog(s: &State, w: f32, h: f32) -> El {
+    let mut list = col().gap(6.);
+    for (i, left) in s.shell.left.iter().enumerate() {
+        list = list.child(
+            row().key(format!("recovery-{i}")).px(12.).py(8.).gap(8.).center_y().radius(8.)
+                .fill(c(0x1c2129)).border(1., c(EDGE))
+                .child(
+                    col().grow(1.).min_w(0.).gap(1.)
+                        .child(label(&left.name, 13., 580., INK).truncate())
+                        .child(label(&left.when, 12., 480., DIM)),
+                )
+                .child(button(format!("recovery-discard-{i}"), "Discard", Kind::Plain, true, move |s| {
+                    project::recover::discard(s, i);
+                }).h(30.).px(12.))
+                .child(button(format!("recovery-restore-{i}"), "Restore", Kind::Primary, true, move |s| {
+                    project::recover::bring_back(s, i);
+                }).h(30.).px(12.)),
+        );
+    }
+    let card = col().key("recovery-dialog").role("dialog").label("Restore unsaved edits?").hit()
+        .w(460.).max_h(h - 80.).px(20.).py(18.).gap(12.).radius(12.)
+        .fill(c(0x161a20)).border(1., c(0x313a47)).shadow(16., 36., c(0x000000).alpha(0.6))
+        .child(
+            row().center_y()
+                .child(label("Restore unsaved edits?", 17., 650., INK).grow(1.))
+                .child(icon("close-recovery", "Decide later", chrome::CLOSE, false, |s, _| s.shell.left.clear()).size(26., 26.)),
+        )
+        .child(label("Atomic closed before these were saved. Restoring doesn't change your saved files.", 12.5, 480., DIM).wrap())
+        .child(list);
+    el().key("recovery-backdrop").absolute(0., 0.).size(w, h).center()
+        .fill(Color::BLACK.alpha(0.55)).on_press(|_: &mut State| {}).child(card)
 }
 
 fn update_machines_dialog(s: &State, upd: &crate::updater::UpdateStatus, w: f32, h: f32) -> El {

@@ -7841,7 +7841,7 @@ fn pages_saved(s: &mut State) -> bool {
 /// Saves this tab if it has unsaved work. False means it must stay open.
 pub(super) fn save_before_restart(s: &mut State) -> bool {
     if busy(s) || !pages_saved(s) {return false;}
-    if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {return true;}
+    if !unsaved(s) {return true;}
     save(s);
     !s.dirty() && !s.editor.changed
 }
@@ -7852,7 +7852,7 @@ pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
     if crate::headless::may_discard(s.tab_id) {return Close;}
     if !pages_saved(s) {return Defer;}
     let name=s.editor.file.parent().map(file_name).unwrap_or_default();
-    if (!s.editor.changed && !s.dirty()) || untouched_starter(s) {
+    if !unsaved(s) {
         return Close;
     }
     if crate::headless::blocked("close a document with unsaved changes. Save first or end the script without closing") {
@@ -8076,6 +8076,10 @@ fn change_bytes(change: &Change) -> usize {
         let _ = serde_json::to_writer(&mut count, pack);
     }
     count.0
+}
+
+pub(super) fn unsaved(s: &State) -> bool {
+    (s.editor.changed || s.dirty()) && !untouched_starter(s)
 }
 
 fn untouched_starter(s: &State) -> bool {

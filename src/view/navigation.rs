@@ -57,6 +57,15 @@ pub(super) struct Shell {
     pub(super) update_check_job: Option<crate::updater::ReleaseCheckJob>,
     pub(super) update_countdown_until: Option<std::time::Instant>,
     pub(super) scheduler: editor::scheduler::FrameScheduler,
+    pub(super) keeper: Option<std::rc::Rc<project::recover::Keeper>>,
+    /// Unsaved work from a window that ended early, on offer until someone chooses.
+    pub(super) left: Vec<project::recover::Left>,
+}
+
+impl Shell {
+    pub(super) fn parked_mut(&mut self) -> impl Iterator<Item = &mut State> {
+        self.parked.iter_mut().map(|tab| &mut **tab)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -198,6 +207,9 @@ pub(crate) fn initialize(s: &mut State) {
             s.shell.update = crate::updater::load_status();
             if !s.shell.prefs.onboarding_done {
                 onboarding::start(s);
+            }
+            if let Ok(dir) = crate::recent::app_data_dir() {
+                project::recover::start(s, dir.join("recovery"));
             }
         }
         Err(err) => {
@@ -635,6 +647,7 @@ fn close_active(s: &mut State, tx: &mut Tx) {
         crate::headless::close_after_answer(close_active);
         return;
     }
+    project::recover::closed(s);
     let closed_tab_id = s.tab_id;
     if s.shell.parked.is_empty() {
         let mut shell = std::mem::take(&mut s.shell);
@@ -689,6 +702,7 @@ pub(super) fn close_all(s: &mut State) -> rune::CloseResponse {
         }
     }
     // Detached requests are owned by their project inbox until explicit resolution.
+    project::recover::all_closed(s);
     Close
 }
 
@@ -749,6 +763,7 @@ pub(super) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if crate::headless::dialog_open() {
         tx.wake_after(std::time::Duration::from_millis(50));
     }
+    project::recover::poll(s, t, tx);
     if s.shell.prefs.gaming_sleep_mode {
         s.shell.scheduler.clear_for_sleep();
         return answered;
