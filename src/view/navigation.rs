@@ -763,7 +763,7 @@ pub(super) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if crate::headless::dialog_open() {
         tx.wake_after(std::time::Duration::from_millis(50));
     }
-    project::recover::poll(s, t, tx);
+    let answered = project::recover::poll(s, t, tx) | answered;
     if s.shell.prefs.gaming_sleep_mode {
         s.shell.scheduler.clear_for_sleep();
         return answered;

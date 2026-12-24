@@ -246,6 +246,45 @@ fn saving_just_before_the_end_leaves_nothing_to_offer() {
 // Windows won't move a folder that holds an open lock.
 #[cfg(unix)]
 #[test]
+fn a_failed_copy_is_told_without_another_edit() {
+    let place = Place::new();
+    let mut s = place.saved_window("Poster");
+    // Asleep, nothing else wakes the window or draws it again.
+    s.shell.prefs.gaming_sleep_mode = true;
+    draw(&mut s, "Edit");
+    fs::rename(place.0.join("copies"), place.0.join("away")).unwrap();
+    fs::write(place.0.join("copies"), "").unwrap();
+    let mut app = app!(s);
+    let rt = app.runtime_mut();
+    let slot = rt.state.recovery.file.clone();
+    let (mut clock, mut wait) = (0., 0.01);
+    for _ in 0..200 {
+        clock += wait;
+        rt.frame(wait);
+        for _ in 0..200 {
+            if slot.writing.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if slot.failed.load(Ordering::SeqCst) {
+            break;
+        }
+        wait = (rt.wake_deadline().expect("no wake before the copy") - clock).clamp(0.01, 5.);
+    }
+    assert!(slot.failed.load(Ordering::SeqCst));
+    let next = rt.wake_deadline().expect("no wake after the copy");
+    assert!(next - clock <= PAUSE + 0.01, "{next} {clock}");
+    assert!(!rt.state.status.contains(NO_COPY));
+    // The window is told to draw it, once.
+    assert!(navigation::poll(&mut rt.state, next + 0.01, &mut Tx::default()), "not drawn");
+    assert!(rt.state.status.contains(NO_COPY), "{}", rt.state.status);
+    assert!(!navigation::poll(&mut rt.state, next + 0.02, &mut Tx::default()));
+}
+
+// Windows won't move a folder that holds an open lock.
+#[cfg(unix)]
+#[test]
 fn a_copy_that_could_not_be_written_is_tried_again() {
     let place = Place::new();
     let mut s = place.saved_window("Poster");
@@ -268,7 +307,7 @@ fn a_copy_that_could_not_be_written_is_tried_again() {
     }
     assert!(slot.failed.load(Ordering::SeqCst));
     rt.frame(3.);
-    assert!(rt.state.status.contains("Save now"), "{}", rt.state.status);
+    assert!(rt.state.status.contains(NO_COPY), "{}", rt.state.status);
     fs::remove_file(&copies).unwrap();
     fs::create_dir(&copies).unwrap();
     for _ in 0..3 {

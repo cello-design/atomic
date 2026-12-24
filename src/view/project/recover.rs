@@ -17,6 +17,7 @@ use std::sync::{
 const PAUSE: f64 = 2.;
 /// A large project takes longer to write, so its copies are further apart: at most a tenth of the time goes into them.
 const SHARE: u32 = 10;
+const NO_COPY: &str = "Atomic can't keep a copy of your unsaved edits. Save often to be safe.";
 /// How long the window may spend copying layers before it draws again.
 const TURN: std::time::Duration = std::time::Duration::from_millis(3);
 
@@ -223,7 +224,7 @@ pub(in crate::view) fn start(s: &mut State, dir: PathBuf) {
     s.shell.left = left_behind(&dir);
     match Keeper::new(dir) {
         Ok(keeper) => s.shell.keeper = Some(Rc::new(keeper)),
-        Err(err) => editor::report(s, Err(format!("Atomic can't keep a copy of unsaved edits · {err}"))),
+        Err(_) => editor::report(s, Err(NO_COPY.into())),
     }
 }
 
@@ -282,40 +283,43 @@ fn read(path: &Path) -> Result<Copy, String> {
     Ok(copy)
 }
 
-/// Keeps every tab's copy in step with its unsaved work.
-pub(in crate::view) fn poll(s: &mut State, t: f64, tx: &mut Tx) {
-    let Some(keeper) = s.shell.keeper.clone().filter(|k| !k.settled.load(Ordering::Relaxed)) else { return };
+/// Keeps every tab's copy in step with its unsaved work. Says whether there is something new to show.
+pub(in crate::view) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let Some(keeper) = s.shell.keeper.clone().filter(|k| !k.settled.load(Ordering::Relaxed)) else { return false };
+    let mut told = false;
     if !s.shell.no_tabs {
-        tick(&keeper, s, t, tx);
+        told |= tick(&keeper, s, t, tx);
     }
     for tab in s.shell.parked_mut() {
-        tick(&keeper, tab, t, tx);
+        told |= tick(&keeper, tab, t, tx);
     }
+    told
 }
 
-fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) {
+fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) -> bool {
     let wait = t < s.recovery.next || s.editor.interacting();
     // Without a copy there is nothing to remove, so the look for unsaved work can wait too.
     if !(wait && s.recovery.last.is_none()) && !worth_keeping(s) {
         forget(keeper, s, false);
         s.recovery.next = t + PAUSE;
-        return;
+        return false;
     }
     if wait {
         tx.wake_after(std::time::Duration::from_secs_f64((s.recovery.next - t).clamp(0.1, PAUSE)));
-        return;
+        return false;
     }
     s.recovery.next = t + PAUSE;
     let slot = &s.recovery.file;
     let resting = slot.rested.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() < t);
     if resting || slot.writing.load(Ordering::SeqCst) > 0 {
         tx.wake_after(std::time::Duration::from_secs_f64(PAUSE));
-        return;
+        return false;
     }
     let failed = slot.failed.swap(false, Ordering::SeqCst);
-    if failed && !s.recovery.told {
+    let tell = failed && !s.recovery.told;
+    if tell {
         s.recovery.told = true;
-        editor::report(s, Err("Atomic can't keep a copy of your unsaved edits. Save now to be safe.".into()));
+        editor::report(s, Err(NO_COPY.into()));
     } else if !failed {
         s.recovery.told = false;
     }
@@ -331,7 +335,10 @@ fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) {
         tx.wake_after(std::time::Duration::from_millis(1));
     } else if changed || failed || !s.recovery.given {
         write(keeper, s, false);
+        // Looks again once it is done, so a failure is said without waiting for another edit.
+        tx.wake_after(std::time::Duration::from_secs_f64(PAUSE));
     }
+    tell
 }
 
 /// Reads this tab's work and writes its copy, all on this thread, for when there may be no later.
@@ -452,10 +459,11 @@ pub(in crate::view) fn bring_back(s: &mut State, i: usize) {
             s.shell.left.remove(i);
             // Its own copy first, so there is always one on disk. Ones in Versions are on disk already.
             let kept = s.shell.keeper.clone().is_none_or(|keeper| !worth_keeping(s) || write_now(&keeper, s));
-            if kept {
-                let _ = fs::remove_file(path);
+            if kept && fs::remove_file(path).is_ok() {
+                editor::report(s, Ok(message));
+            } else {
+                editor::report(s, Ok(format!("{message}. The old copy stays, so Atomic may offer it again.")));
             }
-            editor::report(s, Ok(message));
         }
         Err(err) => editor::report(s, Err(format!("Could not restore {name} · {err}"))),
     }
