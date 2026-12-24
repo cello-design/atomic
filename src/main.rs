@@ -828,7 +828,7 @@ fn main() -> ExitCode {
 }
 
 fn native_app(state: view::State) -> App<view::State> {
-    App::new(AppSpec {
+    let app = App::new(AppSpec {
         min_size: Some((1100.0, 720.0)),
         fonts: lettering::rune_fonts(),
         families: ("Inter", "IBM Plex Mono"),
@@ -863,7 +863,9 @@ fn native_app(state: view::State) -> App<view::State> {
     .on_focus(view::navigation::focus)
     .on_visibility(view::navigation::visibility)
     .on_close_request(view::editor::close)
-    .prewarm_shaders(shaders::all_specs().into_iter().chain([finish::spec()]))
+    .prewarm_shaders(shaders::all_specs().into_iter().chain([finish::spec()]));
+    // A Mac quits without closing the window first. The others always close it, which asks.
+    if cfg!(target_os = "macos") { app.on_quit_request(view::editor::quit) } else { app }
 }
 
 fn run_isometric_cli(args: &[String]) -> Result<(), String> {

@@ -7807,8 +7807,22 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 }
+thread_local! {
+    /// The window's close button asks first, and closing the last window then asks to quit too.
+    static CLOSE_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub fn close(s: &mut State, _: &mut Tx) -> rune::CloseResponse {
-    navigation::close_all(s)
+    let answer = navigation::close_all(s);
+    CLOSE_ALLOWED.set(answer == rune::CloseResponse::Close);
+    answer
+}
+/// Cmd+Q, Quit in the menu and Quit from the Dock end the whole app without closing a window.
+pub fn quit(s: &mut State, _: &mut Tx) -> rune::QuitResponse {
+    if CLOSE_ALLOWED.take() || navigation::close_all(s) == rune::CloseResponse::Close {
+        rune::QuitResponse::Quit
+    } else {
+        rune::QuitResponse::Defer
+    }
 }
 /// True while closing would cut off an export, a transfer or a drag.
 fn busy(s: &mut State) -> bool {
@@ -7918,6 +7932,30 @@ mod scope_tests {
         assert!(!untouched_starter(&s));
         s.saved = Some(s.doc.pack.clone());
         assert!(!untouched_starter(&s));
+    }
+
+    #[test]
+    fn quitting_asks_like_closing_does_but_never_twice() {
+        use rune::{CloseResponse, QuitResponse};
+        let mut s = setup();
+        starter(&mut s);
+        s.saved = None;
+        // An open drag holds a close and a quit the way an unsaved question answered with Cancel does.
+        s.editor.drag = Some(s.editor.scene.clone());
+        let mut tx = Tx::default();
+        assert!(matches!(quit(&mut s, &mut tx), QuitResponse::Defer));
+        assert!(matches!(close(&mut s, &mut tx), CloseResponse::Defer));
+        assert!(matches!(quit(&mut s, &mut tx), QuitResponse::Defer), "a refused close allows nothing");
+        s.editor.drag = None;
+        assert!(matches!(close(&mut s, &mut tx), CloseResponse::Close));
+        // Closing the last window then asks to quit. The person has answered already.
+        s.editor.drag = Some(s.editor.scene.clone());
+        assert!(matches!(quit(&mut s, &mut tx), QuitResponse::Quit));
+        assert!(matches!(quit(&mut s, &mut tx), QuitResponse::Defer), "a later quit asks again");
+        // Only a Mac can quit without closing the window first, so only there does the app ask.
+        let mut app = crate::native_app(s).into_saved_state_runtime((1280., 820.), rune::Env::new(true, 1.));
+        let answer = app.runtime_mut().request_quit(rune::QuitReason::User);
+        assert_eq!(matches!(answer, QuitResponse::Defer), cfg!(target_os = "macos"));
     }
 
     #[test]
