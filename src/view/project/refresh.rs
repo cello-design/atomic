@@ -219,7 +219,7 @@ pub(super) fn read(path: &Path, initial: bool) -> Result<Snapshot, Skip> {
     let pack = disk
         .style
         .as_deref()
-        .map(serde_json::from_slice::<StylePack>)
+        .map(|style| serde_json::from_slice::<StylePack>(style))
         .transpose()
         .map_err(|_| bad())?;
     disk.cache_scene(&scene);

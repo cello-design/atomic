@@ -7,6 +7,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::Path,
+    sync::Arc,
 };
 
 pub(crate) mod record_live;
@@ -16,10 +17,10 @@ pub(super) mod refresh;
 /// A byte-for-byte baseline includes edits by Slate or a text editor between Atomic saves.
 #[derive(Default)]
 pub(super) struct Baseline {
-    identity: std::sync::Arc<()>,
-    pub artwork: Option<Vec<u8>>,
-    style: Option<Vec<u8>>,
-    revision: OnceLock<String>,
+    identity: Arc<()>,
+    pub artwork: Option<Arc<Vec<u8>>>,
+    style: Option<Arc<Vec<u8>>>,
+    revision: Arc<OnceLock<String>>,
     // Disk conflict detection stays byte-exact. History compares saved artwork in memory.
     saved_scene: OnceLock<Box<Scene>>,
 }
@@ -47,14 +48,19 @@ fn same_scene(saved: &Scene, scene: &Scene) -> bool {
         && saved.datasets == *datasets
         && nodes.iter().all(|(id,n)| saved.nodes.get(id) == Some(n))
 }
+fn revision_of(artwork: &Option<Arc<Vec<u8>>>, style: &Option<Arc<Vec<u8>>>) -> String {
+    let bytes = |file: &Option<Arc<Vec<u8>>>| file.clone().unwrap_or_default();
+    crate::mcp::state_hash_bytes(&bytes(artwork), &bytes(style))
+}
 impl Baseline {
     fn revision(&self) -> &str {
-        self.revision.get_or_init(|| {
-            crate::mcp::state_hash_bytes(
-                self.artwork.as_deref().unwrap_or_default(),
-                self.style.as_deref().unwrap_or_default(),
-            )
-        })
+        self.revision.get_or_init(|| revision_of(&self.artwork, &self.style))
+    }
+
+    /// The revision, worked out by whichever thread asks first. A large project takes a moment.
+    fn revision_later(&self) -> impl FnOnce() -> String + Send + use<> {
+        let (kept, artwork, style) = (self.revision.clone(), self.artwork.clone(), self.style.clone());
+        move || kept.get_or_init(|| revision_of(&artwork, &style)).clone()
     }
 
     pub(super) fn cache_scene(&self, scene: &Scene) {
@@ -76,8 +82,8 @@ impl Baseline {
             .map(|r| r.join("style.json"))
             .unwrap_or_else(|| path.with_file_name("style.json"));
         Ok(Self {
-            artwork: optional(path)?,
-            style: optional(&style_path)?,
+            artwork: optional(path)?.map(Arc::new),
+            style: optional(&style_path)?.map(Arc::new),
             identity: Default::default(),
             revision: Default::default(),
             saved_scene: Default::default(),
@@ -176,8 +182,8 @@ pub(super) fn save(s: &mut State) -> Result<String, String> {
     let gone = crate::history::prune(&path);
     s.editor.versions.retain(|version| !gone.contains(version));
     s.editor.baseline = Baseline {
-        artwork: Some(art),
-        style: Some(style_bytes),
+        artwork: Some(Arc::new(art)),
+        style: Some(Arc::new(style_bytes)),
         saved_scene: OnceLock::from(Box::new(s.editor.scene.clone())),
         identity: Default::default(),
         revision: Default::default(),

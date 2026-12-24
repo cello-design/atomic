@@ -9,12 +9,16 @@ use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{
-    Arc, Mutex,
+    Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-/// The longest an edit waits for its copy, in seconds.
+/// How long an edit waits for its copy, in seconds.
 const PAUSE: f64 = 2.;
+/// A large project takes longer to write, so its copies are further apart: at most a tenth of the time goes into them.
+const SHARE: u32 = 10;
+/// How long the window may spend copying layers before it draws again.
+const TURN: std::time::Duration = std::time::Duration::from_millis(3);
 
 /// This window's place for copies. A window that never opened its settings, such as a scripted one, has none.
 pub(in crate::view) struct Keeper {
@@ -28,8 +32,12 @@ pub(in crate::view) struct Keeper {
 /// One tab's copy.
 #[derive(Default)]
 pub(in crate::view) struct Slot {
-    last: Option<(Scene, StylePack)>,
+    /// The work as it was last read, and whether it has been handed over to be written.
+    last: Option<Arc<Work>>,
+    given: bool,
     next: f64,
+    /// Someone was told that copies can't be kept. Once is enough until one works again.
+    told: bool,
     file: Arc<CopyFile>,
 }
 
@@ -40,7 +48,109 @@ struct CopyFile {
     newest: AtomicU64,
     /// The last write didn't reach the disk, so the next pause tries again.
     failed: AtomicBool,
+    /// Writes under way, and when the next may start.
+    writing: AtomicU64,
+    rested: Mutex<Option<std::time::Instant>>,
     disk: Mutex<()>,
+}
+
+/// Unsaved work read from the window. Layers that didn't change are shared with the reading before,
+/// so an edit to a large project copies only what it touched.
+struct Work {
+    /// Everything but the layers.
+    rest: Scene,
+    layers: Vec<(Id, Arc<Node>)>,
+    style: StylePack,
+}
+
+impl Work {
+    /// Reads the window's work. `None` when nothing changed since `last`. The second value is false
+    /// when `turn` ran out first, and the next reading carries on from this one.
+    fn read(s: &State, last: Option<&Work>, turn: Option<std::time::Duration>) -> (Option<Work>, bool) {
+        let started = std::time::Instant::now();
+        let e = &s.editor.scene;
+        let old = last.map(|l| l.layers.as_slice()).unwrap_or_default();
+        let (mut layers, mut at, mut copied, mut whole) = (Vec::with_capacity(e.nodes.len()), 0, 0u32, true);
+        for (id, node) in &e.nodes {
+            // Both lists run in the order of their places.
+            while old.get(at).is_some_and(|(o, _)| place(*o).0 < place(id).0) {
+                at += 1;
+            }
+            match old.get(at).filter(|(o, kept)| *o == id && **kept == *node) {
+                Some((_, kept)) => layers.push((id, kept.clone())),
+                None if !whole => {}
+                None => {
+                    layers.push((id, Arc::new(node.clone())));
+                    copied += 1;
+                    // A few at least, so it always gets there.
+                    whole = !(copied.is_multiple_of(64) && turn.is_some_and(|t| started.elapsed() > t));
+                }
+            }
+        }
+        let Scene { project_id, media_refs, components, libraries, deck_manifest, datasets, proto_vars, nodes: _, order, root: _ } = e;
+        let rest = Scene {
+            project_id: project_id.clone(),
+            media_refs: media_refs.clone(),
+            components: components.clone(),
+            libraries: libraries.clone(),
+            deck_manifest: deck_manifest.clone(),
+            datasets: datasets.clone(),
+            proto_vars: proto_vars.clone(),
+            nodes: Default::default(),
+            order: order.clone(),
+            root: None,
+        };
+        let same = whole && copied == 0 && last.is_some_and(|l| l.layers.len() == layers.len() && l.style == s.doc.pack && same_scene(&l.rest, &rest));
+        ((!same).then(|| Work { rest, layers, style: s.doc.pack.clone() }), whole)
+    }
+
+    /// The same text a saved scene has.
+    fn scene(&self) -> Result<Whole<'_>, serde_json::Error> {
+        let serde_json::Value::Object(mut rest) = serde_json::to_value(&self.rest)? else { unreachable!("a scene is an object") };
+        rest.remove("nodes");
+        Ok(Whole { rest, nodes: Layers(&self.layers) })
+    }
+}
+
+/// A layer's place in the project's table, and which layer has held that place.
+fn place(id: Id) -> (u32, u32) {
+    let n = slotmap::Key::data(&id).as_ffi();
+    (n as u32, (n >> 32) as u32)
+}
+
+#[derive(Serialize)]
+struct Whole<'a> {
+    #[serde(flatten)]
+    rest: serde_json::Map<String, serde_json::Value>,
+    nodes: Layers<'a>,
+}
+
+struct Layers<'a>(&'a [(Id, Arc<Node>)]);
+
+impl Serialize for Layers<'_> {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Place<'a> {
+            value: Option<&'a Node>,
+            version: u32,
+        }
+        use serde::ser::SerializeSeq;
+        let mut out = to.serialize_seq(None)?;
+        let mut next = 0;
+        for (id, node) in self.0 {
+            let (at, version) = place(*id);
+            // Even versions are empty places. The table's first is always empty.
+            for n in next..at {
+                out.serialize_element(&Place { value: None, version: if n == 0 { 0 } else { 2 } })?;
+            }
+            out.serialize_element(&Place { value: Some(node), version })?;
+            next = at + 1;
+        }
+        if next == 0 {
+            out.serialize_element(&Place { value: None, version: 0 })?;
+        }
+        out.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -49,7 +159,7 @@ struct Writing<'a> {
     revision: &'a str,
     existed: bool,
     at: u64,
-    scene: &'a Scene,
+    scene: Whole<'a>,
     style: &'a StylePack,
 }
 
@@ -121,14 +231,24 @@ fn left_behind(dir: &Path) -> Vec<Left> {
     let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
     let mut owners: std::collections::BTreeMap<String, Vec<PathBuf>> = Default::default();
     let mut locks = Vec::new();
+    // Half-written copies from a window that was ended in the middle of a write.
+    let mut unfinished = Vec::new();
     for path in entries.flatten().map(|e| e.path()) {
         let name = file_name(&path);
-        if let Some(id) = name.strip_suffix(".lock") {
+        if let Some((id, _)) = name.strip_prefix('.').filter(|n| n.ends_with(".tmp")).and_then(|n| n.split_once('.')) {
+            unfinished.push((id.to_owned(), path));
+        } else if let Some(id) = name.strip_suffix(".lock") {
             locks.push((id.to_owned(), path));
-        } else if name.ends_with(".json") && !name.starts_with('.')
+        } else if name.ends_with(".json")
             && let Some((id, _)) = name.split_once('.')
         {
             owners.entry(id.to_owned()).or_default().push(path);
+        }
+    }
+    for (id, path) in unfinished {
+        let lock = File::open(dir.join(format!("{id}.lock")));
+        if !lock.is_ok_and(|f| matches!(f.try_lock(), Err(TryLockError::WouldBlock))) {
+            let _ = fs::remove_file(path);
         }
     }
     // Locks of windows that ended long ago without leaving a copy.
@@ -186,30 +306,69 @@ fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) {
         return;
     }
     s.recovery.next = t + PAUSE;
-    let failed = s.recovery.file.failed.swap(false, Ordering::SeqCst);
-    if !failed && s.recovery.last.as_ref().is_some_and(|(scene, style)| *style == s.doc.pack && same_scene(scene, &s.editor.scene)) {
+    let slot = &s.recovery.file;
+    let resting = slot.rested.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() < t);
+    if resting || slot.writing.load(Ordering::SeqCst) > 0 {
+        tx.wake_after(std::time::Duration::from_secs_f64(PAUSE));
         return;
     }
-    write(keeper, s, false);
+    let failed = slot.failed.swap(false, Ordering::SeqCst);
+    if failed && !s.recovery.told {
+        s.recovery.told = true;
+        editor::report(s, Err("Atomic can't keep a copy of your unsaved edits. Save now to be safe.".into()));
+    } else if !failed {
+        s.recovery.told = false;
+    }
+    let (work, whole) = Work::read(s, s.recovery.last.as_deref(), Some(TURN));
+    let changed = work.is_some();
+    if let Some(work) = work {
+        s.recovery.last = Some(Arc::new(work));
+        s.recovery.given = false;
+    }
+    if !whole {
+        // The window draws, then this carries on.
+        s.recovery.next = t;
+        tx.wake_after(std::time::Duration::from_millis(1));
+    } else if changed || failed || !s.recovery.given {
+        write(keeper, s, false);
+    }
 }
 
-/// Writes this tab's copy, on this thread when there may be no later.
+/// Reads this tab's work and writes its copy, all on this thread, for when there may be no later.
+fn write_now(keeper: &Keeper, s: &mut State) -> bool {
+    if let (Some(work), _) = Work::read(s, s.recovery.last.as_deref(), None) {
+        s.recovery.last = Some(Arc::new(work));
+    }
+    write(keeper, s, true)
+}
+
+/// Writes the work that was last read.
 fn write(keeper: &Keeper, s: &mut State, wait: bool) -> bool {
-    let (scene, style) = (s.editor.scene.clone(), s.doc.pack.clone());
-    s.recovery.last = Some((scene.clone(), style.clone()));
+    let Some(work) = s.recovery.last.clone() else { return false };
+    s.recovery.given = true;
     let slot = s.recovery.file.clone();
     let mine = slot.newest.fetch_add(1, Ordering::SeqCst) + 1;
     let (path, file) = (keeper.path(s.tab_id), s.editor.file.clone());
-    let (revision, existed) = (s.editor.baseline.revision().to_owned(), s.editor.baseline.artwork.is_some());
+    let (revision, existed) = (s.editor.baseline.revision_later(), s.editor.baseline.artwork.is_some());
+    slot.writing.fetch_add(1, Ordering::SeqCst);
     let job = move || {
-        let copy = Writing { file: &file, revision: &revision, existed, at: now(), scene: &scene, style: &style };
-        let Ok(bytes) = serde_json::to_vec(&copy) else { return false };
-        let _disk = slot.disk.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.newest.load(Ordering::SeqCst) != mine {
-            return false;
-        }
-        let kept = atomic_write(&path, &bytes).is_ok();
-        slot.failed.store(!kept, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let bytes = work.scene().and_then(|scene| {
+            serde_json::to_vec(&Writing { file: &file, revision: &revision(), existed, at: now(), scene, style: &work.style })
+        });
+        let kept = {
+            let _disk = slot.disk.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.newest.load(Ordering::SeqCst) == mine {
+                let kept = bytes.is_ok_and(|bytes| atomic_write(&path, &bytes).is_ok());
+                slot.failed.store(!kept, Ordering::SeqCst);
+                kept
+            } else {
+                false
+            }
+        };
+        let done = std::time::Instant::now();
+        *slot.rested.lock().unwrap_or_else(|e| e.into_inner()) = Some(done + (done - started) * SHARE);
+        slot.writing.fetch_sub(1, Ordering::SeqCst);
         kept
     };
     if wait {
@@ -221,13 +380,12 @@ fn write(keeper: &Keeper, s: &mut State, wait: bool) -> bool {
 
 /// Removes this tab's copy: its work is saved, or someone chose to let it go.
 fn forget(keeper: &Keeper, s: &mut State, wait: bool) {
-    if s.recovery.last.take().is_none() {
-        return;
-    }
+    let Some(last) = s.recovery.last.take() else { return };
     let slot = s.recovery.file.clone();
     let mine = slot.newest.fetch_add(1, Ordering::SeqCst) + 1;
     let path = keeper.path(s.tab_id);
     let job = move || {
+        drop(last);
         let _disk = slot.disk.lock().unwrap_or_else(|e| e.into_inner());
         if slot.newest.load(Ordering::SeqCst) == mine {
             let _ = fs::remove_file(path);
@@ -269,7 +427,7 @@ pub(in crate::view) fn quitting(s: &mut State) {
 
 fn last_look(keeper: &Keeper, s: &mut State) {
     if worth_keeping(s) {
-        write(keeper, s, true);
+        write_now(keeper, s);
     } else {
         forget(keeper, s, true);
     }
@@ -293,7 +451,7 @@ pub(in crate::view) fn bring_back(s: &mut State, i: usize) {
         Ok(message) => {
             s.shell.left.remove(i);
             // Its own copy first, so there is always one on disk. Ones in Versions are on disk already.
-            let kept = s.shell.keeper.clone().is_none_or(|keeper| !worth_keeping(s) || write(&keeper, s, true));
+            let kept = s.shell.keeper.clone().is_none_or(|keeper| !worth_keeping(s) || write_now(&keeper, s));
             if kept {
                 let _ = fs::remove_file(path);
             }
