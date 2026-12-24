@@ -67,6 +67,9 @@ pub fn reveal_path(p: &Path) -> Result<(), String> {
 /// which would leave a button that seems to do nothing.
 static DIALOG_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// Whether file and question windows run on their own thread.
+pub const ANSWERS_LATER: bool = cfg!(any(target_os = "linux", windows));
+
 type Waiting = Box<dyn FnMut(&mut State) -> bool>;
 thread_local! {
     /// The file window Atomic is waiting for, and what to do with its answer.
@@ -75,17 +78,18 @@ thread_local! {
 
 /// Shows a file or question window and hands the choice to `then`.
 ///
-/// Mac and Windows show it as part of Atomic and wait for it. On Linux it belongs to another
-/// program: waiting would freeze Atomic behind it, so a tiled window keeps its old size and some
-/// desktops offer to end the app as "not responding". There it runs on its own thread, and
-/// [`finish_dialog`] hands over the answer.
+/// A Mac shows it as part of Atomic and waits for it. Waiting freezes the others. On Linux it
+/// belongs to another program, so a tiled window keeps its old size and some desktops offer to end
+/// the app as "not responding". Windows shows it only once the window has nothing left to draw,
+/// and a window that waits never draws: the question stays invisible. Both run it on its own
+/// thread, and [`finish_dialog`] hands over the answer.
 pub fn ask<D: Send + 'static, T: Send + 'static>(
     s: &mut State,
     dialog: D,
     pick: fn(D) -> Option<T>,
     then: impl FnOnce(&mut State, T) + 'static,
 ) {
-    if !cfg!(target_os = "linux") || SESSION.get().is_some() {
+    if !ANSWERS_LATER || SESSION.get().is_some() {
         if let Some(answer) = pick(dialog) {
             then(s, answer);
         }
@@ -134,7 +138,7 @@ pub fn forget_dialog() {
     CLOSING.take();
 }
 
-/// A close that waits for "Save changes?" on Linux: the tabs whose changes may be lost, how to
+/// A close that waits for "Save changes?": the tabs whose changes may be lost, how to
 /// close again, and whether the last answer allows it.
 #[derive(Default)]
 struct Closing {
@@ -304,6 +308,22 @@ mod tests {
         wait_for(s.dialog_tab(), rx, |_, _| panic!("a closed window has no answer"));
         drop(tx);
         assert!(finish_dialog(&mut s) && !dialog_open());
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", windows))]
+    fn a_question_never_holds_up_the_window() {
+        let doc = crate::pack::Document::new(Path::new("/x/style.json"), crate::pack::editorial_warm());
+        let mut s = State::new(doc, false);
+        let (tx, rx) = std::sync::mpsc::channel::<i32>();
+        // Answered only after `ask` has come back.
+        ask(&mut s, rx, |rx| rx.recv_timeout(Duration::from_secs(5)).ok(), |s, _| s.status = "answered".into());
+        assert!(dialog_open(), "it waited for the answer");
+        tx.send(1).unwrap();
+        while !finish_dialog(&mut s) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(s.status, "answered");
     }
 
     #[test]

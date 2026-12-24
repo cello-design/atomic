@@ -244,3 +244,75 @@ fn closing_last_tab_keeps_home_open_until_quit_or_open() {
     drop(app);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Windows draws its minimize, maximize and close buttons over the top right corner and they take
+/// the click, so nothing of ours may sit there.
+#[test]
+fn nothing_to_click_sits_under_the_window_buttons() {
+    use workspace::Tab;
+    // Three 46-point buttons over the 44-point title bar.
+    let (wide, tall) = (138_f32, 44_f32);
+    let mut insets = rune::ChromeInsets::default();
+    (insets.trailing, insets.height) = (wide, tall);
+    let tabs = [Tab::Design, Tab::System, Tab::Flows, Tab::Mood, Tab::Versions, Tab::Exports];
+    let panels = [
+        "", "threads", "comments", "bank", "intake", "home", "onboarding", "review", "chat", "act", "search", "projects",
+        "shapes", "workspaces", "context", "corner", "settings", "settings-projects", "settings-export", "settings-keys",
+        "settings-devices", "settings-help", "keys", "palette", "update", "curate", "system",
+    ];
+    // Every page on its own, then every panel and dialog over the canvas and over the Moodboard.
+    let mut cases: Vec<_> = tabs.map(|t| (t, "")).into();
+    cases.extend(panels.iter().skip(1).filter(|p| **p != "curate").map(|p| (Tab::Design, *p)));
+    cases.extend(["threads", "comments", "bank", "curate"].map(|p| (Tab::Mood, p)));
+    // The smallest window, the size Atomic opens at, a large one, and a 1080p screen at 125% and 150%.
+    let sizes = [(1100., 720.), (1280., 820.), (1920., 1040.), (1536., 824.), (1280., 680.)];
+    let look = |(w, h): (f32, f32)| {
+        let (mut seen, mut under) = (0, std::collections::BTreeSet::new());
+        for (tab, panel) in cases.iter().copied() {
+            let mut s = State::new(Document::new(Path::new("test/style.json"), editorial_warm()), false);
+            s.shell.persist = false;
+            s.editor.scene = crate::brand::board().unwrap();
+            if panel != "system" {
+                s.editor.file = PathBuf::from("test/atomic.json");
+            }
+            s.editor.tab = tab;
+            match panel {
+                "keys" => s.editor.set_help(true),
+                "palette" => s.shell.palette.open(false),
+                "curate" => s.editor.curate_open = true,
+                "corner" => s.shell.popup = Some(Popup::new(Menu::Context([w - 4., 0.]))),
+                "update" => {
+                    s.shell.update = Some(crate::updater::UpdateStatus { available_version: "9.9.9".into(), ..Default::default() });
+                    s.shell.update_dialog = true;
+                }
+                name => preview(&mut s, name),
+            }
+            let mut rt = rune::Runtime::new(s, super::super::view, (w, h), rune::Env { system_dark: true, scale: 1. });
+            rt.set_chrome_insets(insets);
+            // Long enough for what opens to arrive.
+            for _ in 0..4 {
+                rt.frame(0.25);
+            }
+            for e in rt.elements() {
+                let [x, y, ew, eh] = e.visible;
+                let control = e.focusable || matches!(e.role, "button" | "tab" | "switch" | "slider");
+                if !control || e.exiting || ew < 1. || eh < 1. {
+                    continue;
+                }
+                seen += 1;
+                if x + ew > w - wide + 0.5 && y < tall - 0.5 {
+                    under.insert(format!("{panel} {tab:?} at {w:.0}x{h:.0}: {} at {x:.0},{y:.0}, {ew:.0}x{eh:.0}", e.path));
+                }
+            }
+        }
+        (seen, under)
+    };
+    let look = &look;
+    std::thread::scope(|t| {
+        for job in sizes.map(|size| t.spawn(move || look(size))) {
+            let (seen, under) = job.join().unwrap();
+            assert!(seen > 1_000, "{seen}");
+            assert!(under.is_empty(), "under the window buttons:\n{}", under.into_iter().collect::<Vec<_>>().join("\n"));
+        }
+    });
+}

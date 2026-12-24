@@ -1414,7 +1414,7 @@ fn share(s: &State, mut body: El) -> El {
         ),
     ))
 }
-pub(in crate::view) fn settings(s: &State, w: f32, leading: f32) -> El {
+pub(in crate::view) fn settings(s: &State, w: f32, leading: f32, trailing: f32) -> El {
     let mut nav = col()
         .w(240.)
         .h_full()
@@ -1532,7 +1532,9 @@ pub(in crate::view) fn settings(s: &State, w: f32, leading: f32) -> El {
             row()
                 .h(56.)
                 .center_y()
-                .px(20.)
+                .pl(20.)
+                // Windows' own buttons sit over this corner and take the click.
+                .pr(trailing + if trailing > 0. { 14. } else { 20. })
                 .gap(9.)
                 .child(label(scope, 13., 500., DIM).truncate())
                 .child(label("/", 14., 400., DIM))

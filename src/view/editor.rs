@@ -7848,7 +7848,7 @@ pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
         .set_title("Atomic")
         .set_description(format!("Save changes to {name}?"))
         .set_buttons(MessageButtons::YesNoCancel);
-    if cfg!(target_os = "linux") {
+    if crate::headless::ANSWERS_LATER {
         // The answer comes later, and `finish_close` then repeats this close.
         crate::headless::ask_close(s, question, move |s, answer| answer_close(s, answer, &name) == Close);
         return Defer;

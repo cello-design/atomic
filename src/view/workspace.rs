@@ -2535,7 +2535,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         shell = shell.pt(insets.top);
     }
     let root=if s.shell.settings {
-        shell.child(chrome::arrive(s,navigation::settings(s,w,leading),4.))
+        shell.child(chrome::arrive(s,navigation::settings(s,w,leading,insets.trailing),4.))
     }else if s.shell.home.open {
         shell.child(chrome::arrive(s,home::view(s,w,h,leading,insets.trailing,insets.top),4.))
     }else{
