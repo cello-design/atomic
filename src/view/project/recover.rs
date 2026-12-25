@@ -13,9 +13,11 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-/// How long an edit waits for its copy, in seconds.
+/// The least time between two looks for new edits, in seconds.
+const QUICK: f64 = 0.05;
+/// The longest an edit waits to be looked at, and how long a failed copy waits to be told and tried again.
 const PAUSE: f64 = 2.;
-/// A large project takes longer to write, so its copies are further apart: at most a tenth of the time goes into them.
+/// A large project takes longer to look through and write, so its copies are further apart: at most a tenth of the time goes into them.
 const SHARE: u32 = 10;
 const NO_COPY: &str = "Atomic can't keep a copy of your unsaved edits. Save often to be safe.";
 /// How long the window may spend copying layers before it draws again.
@@ -297,22 +299,24 @@ pub(in crate::view) fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
 }
 
 fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) -> bool {
+    let looked = std::time::Instant::now();
+    let next = || t + (looked.elapsed() * SHARE).as_secs_f64().clamp(QUICK, PAUSE);
     let wait = t < s.recovery.next || s.editor.interacting();
     // Without a copy there is nothing to remove, so the look for unsaved work can wait too.
     if !(wait && s.recovery.last.is_none()) && !worth_keeping(s) {
         forget(keeper, s, false);
-        s.recovery.next = t + PAUSE;
+        s.recovery.next = next();
         return false;
     }
     if wait {
-        tx.wake_after(std::time::Duration::from_secs_f64((s.recovery.next - t).clamp(0.1, PAUSE)));
+        tx.wake_after(std::time::Duration::from_secs_f64((s.recovery.next - t).clamp(QUICK, PAUSE)));
         return false;
     }
-    s.recovery.next = t + PAUSE;
     let slot = &s.recovery.file;
-    let resting = slot.rested.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() < t);
-    if resting || slot.writing.load(Ordering::SeqCst) > 0 {
-        tx.wake_after(std::time::Duration::from_secs_f64(PAUSE));
+    let resting = slot.rested.lock().unwrap_or_else(|e| e.into_inner()).map_or(0., |t| t.saturating_duration_since(looked).as_secs_f64());
+    if resting > 0. || slot.writing.load(Ordering::SeqCst) > 0 {
+        s.recovery.next = t + resting.clamp(QUICK, PAUSE);
+        tx.wake_after(std::time::Duration::from_secs_f64(s.recovery.next - t));
         return false;
     }
     let failed = slot.failed.swap(false, Ordering::SeqCst);
@@ -335,8 +339,11 @@ fn tick(keeper: &Keeper, s: &mut State, t: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(1));
     } else if changed || failed || !s.recovery.given {
         write(keeper, s, false);
+        s.recovery.next = if failed { t + PAUSE } else { next() };
         // Looks again once it is done, so a failure is said without waiting for another edit.
         tx.wake_after(std::time::Duration::from_secs_f64(PAUSE));
+    } else {
+        s.recovery.next = next();
     }
     tell
 }

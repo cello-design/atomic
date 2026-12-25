@@ -113,6 +113,33 @@ fn an_edit_survives_the_app_being_ended_and_the_project_stays_untouched() {
     assert!(has(&s, "Lost?") && s.shell.left.is_empty());
 }
 
+/// An edit is on disk about as fast as it is drawn, not seconds later.
+#[test]
+fn an_edit_has_its_copy_within_a_moment() {
+    let place = Place::new();
+    let s = place.saved_window("Poster");
+    let mut app = app!(s);
+    let rt = app.runtime_mut();
+    for _ in 0..4 {
+        rt.frame(1.);
+    }
+    for name in ["One", "Two", "Three"] {
+        draw(&mut rt.state, name);
+        let edited = std::time::Instant::now();
+        for turn in 0.. {
+            assert!(turn < 100, "{name} has no copy after {turn} turns and {:?}", edited.elapsed());
+            rt.frame(0.02);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let kept = fs::read_dir(place.0.join("copies")).unwrap().flatten().map(|e| e.path())
+                .filter(|p| file_name(p).ends_with(".json")).any(|p| read(&p).is_ok_and(|c| c.scene.nodes.values().any(|n| n.name == name)));
+            if kept {
+                println!("{name}: {:?}", edited.elapsed());
+                break;
+            }
+        }
+    }
+}
+
 #[test]
 fn deciding_later_keeps_the_offer_and_discard_ends_it() {
     let place = Place::new();
