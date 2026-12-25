@@ -868,15 +868,75 @@ fn apply_snapshot(s: &mut State, next: refresh::Snapshot) -> bool {
     if disk == s.editor.baseline { return false; }
     if s.editor.changed || s.dirty() {
         // Respect local unsaved work: notify without stomping.
-        s.status = "External MCP update on disk · Save a copy or reload to merge".into();
+        s.status = "External MCP update on disk · Save to load it. Your edits stay in Versions.".into();
         s.tone = Tone::Quiet;
         return true;
     }
+    let next = refresh::Snapshot { stamp, disk, scene: next_scene, pack: next_pack, steps, metadata };
+    show_newer(s, next, false);
+    s.status = format!(
+        "Synced live MCP update · {} layers · Undo to revert",
+        s.editor.scene.order.len()
+    );
+    s.tone = Tone::Good;
+    true
+}
 
+/// Save on a page that was saved elsewhere since it was read. Shows the newer version, so saving works
+/// again. Both sides stay in Versions, and one undo brings the unsaved edits back to save over it.
+/// `None` when nothing newer can be shown and an ordinary save has to answer.
+pub(super) fn take_newer(s: &mut State) -> Option<Result<String, String>> {
+    let path = s.editor.file.clone();
+    if !path.is_absolute() || !refresh::available(&s.editor) || Baseline::read(&path).ok()? == s.editor.baseline {
+        return None;
+    }
+    let next = match refresh::read(&path, false) {
+        Ok(next) => next,
+        Err(refresh::Skip::Busy) => return Some(Err("Another window is saving this project. Try again.".into())),
+        Err(refresh::Skip::Unreadable(_)) => return None,
+    };
+    if next.scene.project_id != s.editor.scene.project_id || next.disk == s.editor.baseline {
+        return None;
+    }
+    let unsaved = editor::unsaved(s);
+    let mut keep = Vec::new();
+    if unsaved {
+        // Theirs too: after an undo, the next save replaces it. Atomic's own saves are there already.
+        let theirs = next.pack.as_ref().unwrap_or(s.pack());
+        let listed = next.metadata.newest().and_then(|v| read_revision(v).ok())
+            .is_some_and(|v| v.style == *theirs && same_scene(&v.scene, &next.scene));
+        if !listed {
+            keep.push(write_revision(&path, &next.scene, theirs, "conflicting-copy", &[]));
+        }
+        keep.push(write_revision(&path, &s.editor.scene, s.pack(), "conflicting-copy", &[]));
+    }
+    let keep = match keep.into_iter().collect::<Result<Vec<_>, _>>() {
+        Ok(keep) => keep,
+        Err(err) => return Some(Err(err)),
+    };
+    show_newer(s, next, true);
+    for version in keep {
+        s.editor.versions.insert(0, version);
+    }
+    Some(Ok(if unsaved {
+        "This project was saved elsewhere, so the newer version is shown. Undo brings your edits back. They're in Versions too."
+    } else {
+        "This project was saved elsewhere, so the newer version is shown."
+    }.into()))
+}
+
+/// Puts a newer version from disk on screen, as one undo step. `style` also undoes the design system.
+fn show_newer(s: &mut State, next: refresh::Snapshot, style: bool) {
+    let refresh::Snapshot { stamp, disk, scene: next_scene, pack: next_pack, steps, metadata } = next;
+    s.editor.last_disk_stamp = Some(stamp);
     if let Some(root) = &next_scene.root { crate::lettering::register_project_fonts(root); }
     let prev_scene = std::mem::replace(&mut s.editor.scene, next_scene);
     let prev_sel = s.editor.selection();
-    s.editor.remember(editor::Change::Canvas(prev_scene, prev_sel));
+    s.editor.remember(if style {
+        editor::Change::Merge(prev_scene, prev_sel, Box::new(s.doc.pack.clone()))
+    } else {
+        editor::Change::Canvas(prev_scene, prev_sel)
+    });
     if let Some(pack) = next_pack {
         s.doc.pack = pack.clone();
         s.saved = Some(pack);
@@ -915,12 +975,6 @@ fn apply_snapshot(s: &mut State, next: refresh::Snapshot) -> bool {
         .map(|a| a.provider.clone());
     apply_edit_markers(s, &active_id, &active_name, fallback_actor.as_deref(), &steps);
     metadata.apply(&mut s.editor);
-    s.status = format!(
-        "Synced live MCP update · {} layers · Undo to revert",
-        s.editor.scene.order.len()
-    );
-    s.tone = Tone::Good;
-    true
 }
 
 /// Folders and files a copy leaves behind: history, sessions, and what only fits the original.
@@ -1637,6 +1691,62 @@ mod tests {
         let _guard = guard(&b.editor.file).unwrap();
         assert!(save(&mut b).unwrap_err().contains("Another window"));
         drop(_guard);
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// ATM-130: an agent's save used to block Save until the project was closed or copied.
+    #[test]
+    fn save_after_an_agent_saved_shows_its_version_and_works_again() {
+        let root = std::env::temp_dir().join(format!("atomic-newer-{}", key()));
+        let mut s = fresh(&root);
+        save(&mut s).unwrap();
+        let file = s.editor.file.clone();
+        let (mine, theirs) = (s.editor.scene.order[1], s.editor.scene.order[2]);
+        let edit = |s: &mut State, id: Id, x: f64| {
+            let old = s.editor.scene.clone();
+            s.editor.scene.nodes[id].x = x;
+            s.editor.record(old);
+        };
+        let agent = |x: f64| {
+            let mut scene: Scene = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            scene.nodes[theirs].x = x;
+            atomic_write(&file, &serde_json::to_vec_pretty(&scene).unwrap()).unwrap();
+        };
+        let on_disk = |id: Id| fresh(&root).editor.scene.nodes[id].x;
+        let held = |s: &State, id: Id, x: f64| s.editor.versions.iter().any(|v| read_revision(v).unwrap().scene.nodes[id].x == x);
+        let first = s.editor.scene.nodes[mine].x;
+
+        s.preset(1);
+        let style = s.pack().clone();
+        edit(&mut s, mine, 47.);
+        agent(300.);
+        assert!(sync_from_disk(&mut s));
+        assert!(s.status.contains("Save to load it"), "{}", s.status);
+        // Closing with these edits still stops, and nothing on disk changes.
+        assert!(!editor::save_before_restart(&mut s) && s.editor.changed);
+        assert_eq!((on_disk(mine), on_disk(theirs)), (first, 300.));
+
+        editor::save(&mut s);
+        assert_eq!(s.tone, Tone::Good, "{}", s.status);
+        assert_eq!((s.editor.scene.nodes[mine].x, s.editor.scene.nodes[theirs].x), (first, 300.));
+        assert!(!editor::unsaved(&s) && held(&s, mine, 47.) && held(&s, theirs, 300.));
+        assert_eq!((on_disk(mine), on_disk(theirs)), (first, 300.));
+
+        // One undo brings back the edits and the style, and Save keeps them.
+        s.history(false);
+        assert_eq!(s.editor.scene.nodes[mine].x, 47.);
+        assert!(*s.pack() == style && editor::unsaved(&s));
+        editor::save(&mut s);
+        assert_eq!(s.tone, Tone::Good, "{}", s.status);
+        assert_eq!(on_disk(mine), 47.);
+        assert!(!editor::unsaved(&s) && *fresh(&root).pack() == style && held(&s, theirs, 300.));
+
+        // It happens again later, and an edit on top of the newer version saves both.
+        edit(&mut s, mine, 48.);
+        agent(301.);
+        editor::save(&mut s);
+        edit(&mut s, mine, 49.);
+        editor::save(&mut s);
+        assert_eq!((on_disk(mine), on_disk(theirs)), (49., 301.), "{}", s.status);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

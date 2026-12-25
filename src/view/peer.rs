@@ -875,7 +875,7 @@ pub(super) fn toggle(s: &mut State) {
     }
     let host = cfg!(target_os = "windows");
     if !host && (s.editor.changed || s.dirty()) {
-        editor::save(s);
+        editor::save_or_stop(s);
         if s.editor.changed || s.dirty() {
             return;
         }

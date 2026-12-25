@@ -106,7 +106,7 @@ pub(super) fn collect(s: &mut State) -> bool {
     }
 }
 
-fn available(e: &editor::Editor) -> bool {
+pub(super) fn available(e: &editor::Editor) -> bool {
     !e.interacting() && e.peer.is_none() && e.session.is_none() && e.job.is_none()
 }
 

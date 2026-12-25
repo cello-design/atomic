@@ -1985,7 +1985,17 @@ pub(super) fn report(s: &mut State, result: Result<String, String>) {
         }
     }
 }
+/// Save, as someone presses it. When an agent or another window saved this page first, it shows their
+/// version with the unsaved edits one undo away.
 pub fn save(s: &mut State) {
+    match project::take_newer(s) {
+        Some(result) => report(s, result),
+        None => save_or_stop(s),
+    }
+}
+/// Saves what is on screen, or leaves it unsaved. For closing, restarting and sharing, which carry on
+/// only when the edits are in the project.
+pub(super) fn save_or_stop(s: &mut State) {
     if !s.editor.file.is_absolute() {
         let dialog = rfd::FileDialog::new().set_title("Choose a folder to save this project");
         crate::headless::ask(s, dialog, |d| d.select_folder(), |s, dir| {
@@ -7842,7 +7852,7 @@ fn pages_saved(s: &mut State) -> bool {
 pub(super) fn save_before_restart(s: &mut State) -> bool {
     if busy(s) || !pages_saved(s) {return false;}
     if !unsaved(s) {return true;}
-    save(s);
+    save_or_stop(s);
     !s.dirty() && !s.editor.changed
 }
 pub(super) fn confirm_close(s: &mut State) -> rune::CloseResponse {
@@ -7886,7 +7896,7 @@ fn answer_close(s: &mut State, answer: rfd::MessageDialogResult, name: &str) -> 
             if s.editor.file.as_os_str().is_empty() {
                 s.save()
             } else {
-                save(s)
+                save_or_stop(s)
             }
             if s.dirty() || s.editor.changed {
                 Defer

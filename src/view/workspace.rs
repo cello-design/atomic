@@ -563,6 +563,10 @@ impl Metadata {
         }
     }
 
+    pub(super) fn newest(&self) -> Option<&PathBuf> {
+        self.versions.first()
+    }
+
     pub(super) fn apply(self, e: &mut editor::Editor) {
         e.preview = None;
         e.branch_revision = None;
