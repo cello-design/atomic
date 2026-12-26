@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <a href="https://atomic.cello.design/releases/v0.1.7/Atomic-macos-arm64.zip"><img src=".github/readme/download-mac.png" height="44" alt="Download for Mac"></a>&nbsp;
-  <a href="https://atomic.cello.design/releases/v0.1.7/Atomic-windows-x64.zip"><img src=".github/readme/download-win.png" height="44" alt="Download for Windows"></a>&nbsp;
-  <a href="https://atomic.cello.design/releases/v0.1.7/atomic-0.1.7-x86_64-linux.AppImage"><img src=".github/readme/download-linux.png" height="44" alt="Download for Linux (testing)"></a>
+  <a href="https://atomic.cello.design/releases/v0.1.8/Atomic-macos-arm64.zip"><img src=".github/readme/download-mac.png" height="44" alt="Download for Mac"></a>&nbsp;
+  <a href="https://atomic.cello.design/releases/v0.1.8/Atomic-windows-x64.zip"><img src=".github/readme/download-win.png" height="44" alt="Download for Windows"></a>&nbsp;
+  <a href="https://atomic.cello.design/releases/v0.1.8/atomic-0.1.8-x86_64-linux.AppImage"><img src=".github/readme/download-linux.png" height="44" alt="Download for Linux (testing)"></a>
 </p>
 
-<p align="center"><sub>The Linux version is for testing and isn't stable yet. There's also a <a href="https://atomic.cello.design/releases/v0.1.7/atomic-0.1.7-x86_64-unknown-linux-gnu.tar.gz">tar.gz</a>.</sub></p>
+<p align="center"><sub>The Linux version is for testing and isn't stable yet. There's also a <a href="https://atomic.cello.design/releases/v0.1.8/atomic-0.1.8-x86_64-unknown-linux-gnu.tar.gz">tar.gz</a>.</sub></p>
 
 <p align="center">
   <a href="https://atomic.cello.design">Website</a> ·
